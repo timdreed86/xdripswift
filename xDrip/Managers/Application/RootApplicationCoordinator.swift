@@ -3373,6 +3373,10 @@ extension RootApplicationCoordinator: @preconcurrency UNUserNotificationCenterDe
             // banner avoids showing the same title and message twice. A terminal failure remains
             // a real alarm, so it may still make its one-off sound and remain in Notification Center.
             completionHandler(isTerminal ? [.sound, .list] : [])
+        } else if notification.request.identifier == AlertManager.testAlarmNotificationIdentifier {
+            // Alarm Type test (Settings): show it as a real alarm would appear. .sound only plays a
+            // sound the notification carries (Override Mute off); the app plays its own otherwise.
+            completionHandler([.banner, .list, .sound])
             // this will verify if it concerns an alert notification, if not pickerviewData will be nil
         } else if let pickerViewData = alertManager?.userNotificationCenter(center, willPresent: notification, withCompletionHandler: completionHandler) {
             presentPicker(pickerViewData)
@@ -3425,6 +3429,9 @@ extension RootApplicationCoordinator: @preconcurrency UNUserNotificationCenterDe
             // active banner behind and make the notification and banner behave like separate
             // alerts. The in-app banner remains the single route to the relevant detail view.
             rootTabStateModel?.showHomeForSensorHealthNotification()
+        } else if response.notification.request.identifier == AlertManager.testAlarmNotificationIdentifier {
+            // Alarm Type test: tapping or dismissing it stops its sound. Nothing else is changed.
+            alertManager?.stopTestAlarm()
         } else {
             // it's not an initial calibration request notification that the user clicked, by calling alertManager?.userNotificationCenter, we check if it was an alert notification that was clicked and if yes pickerViewData will have the list of alert snooze values
             if let pickerViewData = alertManager?.userNotificationCenter(center, didReceive: response) {

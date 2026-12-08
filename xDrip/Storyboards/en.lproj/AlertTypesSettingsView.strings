@@ -16,3 +16,13 @@
 
 "alerttypesettingsview_repeatsound" = "Repeat Sound";
 "alerttypesettingsview_previewalert" = "Preview Alert";
+"alerttypesettingsview_testsection" = "Test This Alarm";
+"alerttypesettingsview_testonphone" = "Test on iPhone";
+"alerttypesettingsview_testonwatch" = "Test on Watch";
+"alerttypesettingsview_testonphonescheduled" = "Test alarm in 5 seconds. You can lock the iPhone now.";
+"alerttypesettingsview_testonwatchsending" = "Sending to the Watch in 5 seconds…";
+"alerttypesettingsview_testonwatchdelivered" = "Delivered to Watch";
+"alerttypesettingsview_testonwatchnotreachable" = "Watch not reachable — open xDrip on the Watch and try again";
+"alerttypesettingsview_testfooter" = "Uses the settings above, including unsaved changes. A test does not snooze or change any alarm.";
+"alerttypesettingsview_testnotificationtitle" = "TEST: ";
+"alerttypesettingsview_testnotificationbody" = "This is a test alarm. Nothing is snoozed or changed.";

@@ -255,7 +255,21 @@ struct DirectWatchSplitAlarm: Codable, Equatable {
     let body: String
     let raisedAt: Date
 
-    var notificationIdentifier: String { "splitWatchAlarm.\(alert.rawValue)" }
+    /// Test alarms from Settings > Alarm Types carry this ID prefix. Both devices ignore responses
+    /// to them: no snooze, no escalation.
+    static let testIDPrefix = "test."
+
+    static func isTestID(_ id: String?) -> Bool { id?.hasPrefix(testIDPrefix) == true }
+
+    var isTest: Bool { Self.isTestID(id) }
+
+    /// A test uses its own notification, so it never replaces a real alarm still on the Watch.
+    var notificationIdentifier: String { isTest ? "splitWatchAlarm.test" : "splitWatchAlarm.\(alert.rawValue)" }
+
+    /// A test alarm. alert only fills the required field; the Watch ignores responses to tests.
+    static func test(title: String, body: String, at date: Date) -> Self {
+        Self(id: testIDPrefix + UUID().uuidString, alert: .high, title: title, body: body, raisedAt: date)
+    }
 
     var payload: [String: Any] {
         guard let data = try? JSONEncoder().encode(self) else { return [:] }
@@ -276,6 +290,9 @@ struct DirectWatchSplitAlarmAck: Codable, Equatable {
     let alert: DirectWatchAlertPolicy.GlucoseAlert
     let snoozed: Bool
     let at: Date
+
+    /// A response to a test alarm from Settings > Alarm Types.
+    var isTest: Bool { DirectWatchSplitAlarm.isTestID(alarmID) }
 
     var payload: [String: Any] {
         guard let data = try? JSONEncoder().encode(self) else { return [:] }

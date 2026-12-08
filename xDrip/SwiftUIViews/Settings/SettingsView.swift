@@ -50,12 +50,15 @@ struct SettingsNavigationView: View {
 
     private let coreDataManager: CoreDataManager
     private let soundPlayer: SoundPlayer
+    /// Used by the Alarm Type editor's test buttons.
+    private let alertManager: AlertManager?
     private let incomingBackupRequest: IncomingBackupRequest?
     private let consumeIncomingBackup: (UUID) -> Void
 
     init(
         coreDataManager: CoreDataManager,
         soundPlayer: SoundPlayer,
+        alertManager: AlertManager? = nil,
         selectedFollowerActions: SelectedFollowerActions,
         dexcomShareUploadActions: DexcomShareUploadActions,
         incomingBackupRequest: IncomingBackupRequest?,
@@ -72,6 +75,7 @@ struct SettingsNavigationView: View {
 
         self.coreDataManager = coreDataManager
         self.soundPlayer = soundPlayer
+        self.alertManager = alertManager
         self.incomingBackupRequest = incomingBackupRequest
         self.consumeIncomingBackup = consumeIncomingBackup
         _router = StateObject(wrappedValue: router)
@@ -167,6 +171,7 @@ struct SettingsNavigationView: View {
             AlertTypeEditorView(
                 alertType: alertType,
                 coreDataManager: coreDataManager,
+                alertManager: alertManager,
                 close: {
                     router.closeCurrentView()
                     listViewModel.reload()

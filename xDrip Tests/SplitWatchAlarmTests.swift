@@ -351,4 +351,69 @@ final class SplitWatchAlarmTests: XCTestCase {
         drainMainQueue()
         XCTAssertEqual(fired, 0, "a late reply for a cancelled alarm does nothing")
     }
+
+    // MARK: - Alarm Type tests (Settings > Alarm Types)
+
+    func testTestAlarmIsMarkedAndUsesItsOwnNotification() {
+        let test = DirectWatchSplitAlarm.test(title: "TEST: Loud", body: "", at: now)
+        XCTAssertTrue(test.isTest)
+        XCTAssertEqual(DirectWatchSplitAlarm.decode(test.payload), test)
+        XCTAssertEqual(test.notificationIdentifier, "splitWatchAlarm.test")
+        for alert in DirectWatchAlertPolicy.GlucoseAlert.allCases {
+            let real = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: "", body: "", raisedAt: now)
+            XCTAssertFalse(real.isTest)
+            XCTAssertNotEqual(real.notificationIdentifier, test.notificationIdentifier, "a test never replaces a real alarm on the Watch")
+        }
+        XCTAssertTrue(DirectWatchSplitAlarmAck(alarmID: test.id, alert: test.alert, snoozed: true, at: now).isTest)
+        XCTAssertFalse(DirectWatchSplitAlarmAck(alarmID: nil, alert: .high, snoozed: true, at: now).isTest)
+        XCTAssertFalse(DirectWatchSplitAlarmAck(alarmID: UUID().uuidString, alert: .high, snoozed: true, at: now).isTest)
+    }
+
+    func testSendTestHasNoBackstopOrEscalationInAnyMode() throws {
+        for mode in WatchAlarmMode.allCases {
+            let harness = try makeHarness(mode: mode)
+            var results: [Bool] = []
+            harness.coordinator.sendTest(title: "TEST: Loud", body: "") { results.append($0) }
+            XCTAssertEqual(harness.sent.count, 1)
+            XCTAssertTrue(harness.sent[0].0.isTest)
+            XCTAssertTrue(harness.center.added.isEmpty, "a test schedules no phone backstop")
+            harness.sent[0].1(true)
+            harness.sent[0].1(false)
+            drainMainQueue()
+            XCTAssertEqual(results, [true], "the result is reported once")
+            harness.clock.date = harness.clock.date.addingTimeInterval(3600)
+            harness.coordinator.escalateOverdue()
+            XCTAssertTrue(harness.center.added.isEmpty)
+        }
+    }
+
+    func testSendTestFailsWithoutAWatchLink() throws {
+        let harness = try makeHarness()
+        harness.coordinator.send = nil
+        var results: [Bool] = []
+        harness.coordinator.sendTest(title: "TEST: Loud", body: "") { results.append($0) }
+        drainMainQueue()
+        XCTAssertEqual(results, [false])
+    }
+
+    func testAlertManagerIgnoresResponsesToTestAlarms() throws {
+        let core = CoreDataManager(inMemoryModelName: "xdrip")
+        let manager = AlertManager(coreDataManager: core, soundPlayer: nil, notificationCenter: NotificationCenterSpy())
+        let harness = try makeHarness()
+        manager.splitWatchAlarms = harness.coordinator
+        var fired = 0
+        XCTAssertTrue(harness.coordinator.offerToWatch(alert: .high, title: "HIGH 250", body: "",
+                                                       backstopContent: UNMutableNotificationContent(), firePhone: { fired += 1 }))
+        harness.sent[0].1(true)
+        drainMainQueue()
+
+        let test = DirectWatchSplitAlarm.test(title: "TEST: Loud", body: "", at: harness.clock.date)
+        manager.receiveWatchAlarmAck(DirectWatchSplitAlarmAck(alarmID: test.id, alert: test.alert, snoozed: true,
+                                                              at: harness.clock.date.addingTimeInterval(10)))
+        XCTAssertFalse(manager.getSnoozeParameters(alertKind: .high).getSnoozeValue().isSnoozed, "a test response never snoozes")
+        harness.clock.date = harness.clock.date.addingTimeInterval(5 * 60)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "a test response does not answer the real High alarm")
+        withExtendedLifetime(core) {}
+    }
 }
