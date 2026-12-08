@@ -131,7 +131,7 @@ final class SplitWatchAlarmCoordinator {
         let alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
         let replyLock = NSLock()
         var answered = false
-        let finish: (Bool) -> Void = { [log] delivered in
+        let finish: (Bool) -> Void = { [log = self.log] delivered in
             replyLock.lock()
             let first = !answered
             answered = true
