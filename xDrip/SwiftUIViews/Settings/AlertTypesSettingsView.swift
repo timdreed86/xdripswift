@@ -495,18 +495,35 @@ final class AlertTypeEditorViewModel: ObservableObject {
         phoneTestStatus = Texts_AlertTypeSettingsView.testOnPhoneScheduled
     }
 
-    /// Sends a test alarm to the Watch after testDelay over the live Split mode link and shows the result.
+    /// Sends a test alarm to the Watch after testDelay over the live link and shows the result.
     func testOnWatch() {
         guard let alertManager, enabled, !isWatchTestRunning else { return }
         stopSoundPlayerIfPlaying()
         isWatchTestRunning = true
         watchTestStatus = Texts_AlertTypeSettingsView.testOnWatchSending
-        alertManager.testAlarmOnWatch(name: name, after: Self.testDelay) { [weak self] delivered in
+        alertManager.testAlarmOnWatch(name: name, after: Self.testDelay) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isWatchTestRunning = false
-                self.watchTestStatus = delivered ? Texts_AlertTypeSettingsView.testOnWatchDelivered : Texts_AlertTypeSettingsView.testOnWatchNotReachable
+                self.watchTestStatus = Self.watchTestText(result)
             }
+        }
+    }
+
+    /// The specific reason, so a failed test points at the fix (Watch notification permission,
+    /// Watch app asleep, no reply) instead of a generic "not reachable".
+    nonisolated static func watchTestText(_ result: SplitWatchTestResult) -> String {
+        switch result {
+        case .delivered:
+            return Texts_AlertTypeSettingsView.testOnWatchDelivered
+        case .refused(let reason):
+            return String(format: Texts_AlertTypeSettingsView.testOnWatchRefused, reason)
+        case .notReachable(let reason):
+            return String(format: Texts_AlertTypeSettingsView.testOnWatchNotReachable, reason)
+        case .failed(let reason):
+            return String(format: Texts_AlertTypeSettingsView.testOnWatchFailed, reason)
+        case .noReply:
+            return Texts_AlertTypeSettingsView.testOnWatchNoReply
         }
     }
 

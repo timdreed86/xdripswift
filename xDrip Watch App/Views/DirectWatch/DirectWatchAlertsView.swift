@@ -16,6 +16,20 @@ struct DirectWatchAlertsView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
             List {
+                if collector.splitAlarmMode || collector.alarmStatus?.notificationsAllowed == false {
+                    Section {
+                        if collector.alarmStatus?.notificationsAllowed == false {
+                            // Without permission this Watch can never alarm: say so plainly.
+                            Text(TextsDirectWatch.notificationsNotAllowed)
+                                .foregroundStyle(.red)
+                        }
+                        if collector.splitAlarmMode {
+                            Text(String(format: TextsDirectWatch.splitModeExplanation,
+                                        collector.configuration?.splitEscalationMinutes ?? 5))
+                                .font(.footnote)
+                        }
+                    }
+                }
                 Section {
                     Toggle(isOn: Binding(get: { collector.urgentLowNotificationsEnabled },
                                          set: { collector.setUrgentLowNotificationsEnabled($0) })) {
@@ -47,6 +61,7 @@ struct DirectWatchAlertsView: View {
             .foregroundStyle(.colorPrimary)
         }
         .navigationTitle(TextsDirectWatch.alerts)
+        .onAppear { collector.refreshAlarmStatus() }
     }
 
     private func alertLabel(_ title: String, schedule: [DirectWatchAlertEntry]?, above: Bool = false, at date: Date) -> some View {

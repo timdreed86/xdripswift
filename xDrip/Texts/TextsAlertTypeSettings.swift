@@ -46,9 +46,15 @@ class Texts_AlertTypeSettingsView {
 
     static let testOnWatchSending = NSLocalizedString("alerttypesettingsview_testonwatchsending", tableName: filename, bundle: .main, value: "Sending to the Watch in 5 seconds…", comment: "Shown after tapping Test on Watch, while waiting for the Watch")
 
-    static let testOnWatchDelivered = NSLocalizedString("alerttypesettingsview_testonwatchdelivered", tableName: filename, bundle: .main, value: "Delivered to Watch", comment: "Shown when the Watch confirmed it showed the test alarm")
+    static let testOnWatchDelivered = NSLocalizedString("alerttypesettingsview_testonwatchdelivered", tableName: filename, bundle: .main, value: "Delivered now: the Watch confirmed it showed the test alarm.", comment: "Shown when the Watch confirmed it showed the test alarm")
 
-    static let testOnWatchNotReachable = NSLocalizedString("alerttypesettingsview_testonwatchnotreachable", tableName: filename, bundle: .main, value: "Watch not reachable — open xDrip on the Watch and try again", comment: "Shown when the Watch did not confirm the test alarm within 15 seconds")
+    static let testOnWatchNotReachable = NSLocalizedString("alerttypesettingsview_testonwatchnotreachable_reason", tableName: filename, bundle: .main, value: "Not sent: %@. This live test needs xDrip open on the Watch. Real Split alarms do not depend on it: the Watch raises them from its own readings while its app is asleep.", comment: "Shown when the test could not be sent live to the Watch; %@ is the WatchConnectivity reason")
+
+    static let testOnWatchRefused = NSLocalizedString("alerttypesettingsview_testonwatchrefused", tableName: filename, bundle: .main, value: "The Watch refused: %@. Until notifications for xDrip are allowed on the Watch (Watch app on iPhone > Notifications > xDrip), the Watch cannot sound any alarm and the iPhone sounds them all.", comment: "Shown when the Watch replied that it cannot post the test alarm; %@ is its reason")
+
+    static let testOnWatchFailed = NSLocalizedString("alerttypesettingsview_testonwatchfailed", tableName: filename, bundle: .main, value: "Send failed: %@", comment: "Shown when sending the test to the Watch failed; %@ is the error")
+
+    static let testOnWatchNoReply = NSLocalizedString("alerttypesettingsview_testonwatchnoreply", tableName: filename, bundle: .main, value: "No reply from the Watch within 15 seconds. The Watch app may be on an older build or was suspended mid-test.", comment: "Shown when the Watch did not reply to the test alarm within 15 seconds")
 
     static let testFooter = NSLocalizedString("alerttypesettingsview_testfooter", tableName: filename, bundle: .main, value: "Uses the settings above, including unsaved changes. A test does not snooze or change any alarm.", comment: "Footer below the alarm type test buttons")
 

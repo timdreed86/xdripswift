@@ -11,40 +11,48 @@ import UserNotifications
 
 /// Phone side of the "Split" Watch notifications setting.
 ///
-/// AlertManager still evaluates every alarm (thresholds, schedules, snooze). For a glucose alarm
-/// it asks this coordinator whether the Watch should sound it instead of the phone. The phone
-/// stays quiet only after the Watch confirms it posted the alarm, and the phone sounds the alarm
-/// itself when:
-/// - the Watch is not connected or did not confirm delivery within 15 seconds (immediately),
-/// - the user has not responded on either device by the escalation deadline.
+/// AlertManager still evaluates every alarm (thresholds, schedules, snooze). The Watch evaluates the
+/// same thresholds on its own readings and sounds glucose alarms itself, even while its app is
+/// asleep. For an immediate glucose alarm this coordinator decides whether the phone waits:
+/// - the Watch cannot alarm (not collecting within 10 minutes, notifications not allowed on the
+///   Watch, Split not yet confirmed by the Watch, Direct to Watch off): the phone sounds now;
+/// - otherwise the phone waits, and sounds the alarm itself at the escalation deadline unless a
+///   Watch response (opened, dismissed, snoozed) for that alarm kind arrives first.
 ///
 /// Two backstops enforce the deadline: an in-app timer (full alarm with Override Mute) and a
-/// pending iOS notification scheduled before the Watch is contacted, which fires even if iOS
-/// suspends or terminates the app in the meantime.
+/// pending iOS notification scheduled when the wait starts, which fires even if iOS suspends or
+/// terminates the app in the meantime. A Watch "raised" report never ends the wait.
 final class SplitWatchAlarmCoordinator {
     typealias GlucoseAlert = DirectWatchAlertPolicy.GlucoseAlert
 
     struct WatchLink {
+        /// WCSession reachability now: only used for the optional live copy of the alarm.
         let reachableNow: Bool
-        let lastContact: Date?
-        let lastReading: Date?
-        static let disconnected = WatchLink(reachableNow: false, lastContact: nil, lastReading: nil)
+        let capability: SplitWatchAlarmPolicy.WatchCapability
+        static let disconnected = WatchLink(reachableNow: false, capability: .notConfigured)
     }
 
-    /// Sends the alarm live. The completion must be called with true only when the Watch replied
-    /// that it posted the notification.
-    var send: ((DirectWatchSplitAlarm, @escaping (Bool) -> Void) -> Void)?
+    /// Sends an alarm live. Real alarms do not depend on it; tests report its result.
+    var send: ((DirectWatchSplitAlarm, @escaping (SplitWatchTestResult) -> Void) -> Void)?
     var watchLink: () -> WatchLink = { .disconnected }
 
-    /// One unacknowledged Watch alarm per kind. Repeats keep the first deadline.
+    /// One unanswered alarm per kind. Repeats keep the first deadline.
     private struct Episode {
-        let firstSentAt: Date
-        var alarmID: String
+        let start: Date
+        let readingAt: Date?
         var firePhone: () -> Void
         var timer: DispatchWorkItem?
     }
 
+    /// The latest Watch response per kind, kept so a response that reaches the phone before the
+    /// phone's own copy of the same reading still answers that alarm.
+    private struct Response {
+        let at: Date
+        let readingAt: Date?
+    }
+
     private var episodes: [GlucoseAlert: Episode] = [:]
+    private var watchResponses: [GlucoseAlert: Response] = [:]
     private let lock = NSLock()
     private let notificationCenter: AlertNotificationScheduling
     private let now: () -> Date
@@ -63,28 +71,25 @@ final class SplitWatchAlarmCoordinator {
     private var escalationDelay: TimeInterval { TimeInterval(defaults.splitWatchAlarmEscalationMinutes * 60) }
 
     /// Decides who sounds an immediate glucose alarm.
+    /// - parameter readingAt: the reading that raised the alarm, to match Watch responses to it.
     /// - returns: false when the phone must sound it now, as in Traditional mode. true when the
-    ///   Watch was asked to sound it; firePhone is then called later if escalation is needed.
-    func offerToWatch(alert: GlucoseAlert, title: String, body: String,
+    ///   phone waits for the Watch; firePhone is then called later if nobody answers.
+    func offerToWatch(alert: GlucoseAlert, readingAt: Date?, title: String, body: String,
                       backstopContent: UNNotificationContent, firePhone: @escaping () -> Void) -> Bool {
         let date = now()
         let link = watchLink()
-        let owner = SplitWatchAlarmPolicy.owner(
-            mode: defaults.watchAlarmMode, alertIsRoutable: true,
-            watchLive: SplitWatchAlarmPolicy.watchIsLive(reachableNow: link.reachableNow, lastContact: link.lastContact, now: date),
-            watchFresh: SplitWatchAlarmPolicy.watchIsFresh(lastReading: link.lastReading, now: date))
-        guard owner == .watch, let send else {
-            // The phone sounds this alarm itself. Any earlier Watch episode for it is replaced.
+        let mode = defaults.watchAlarmMode
+        guard SplitWatchAlarmPolicy.owner(mode: mode, alertIsRoutable: true, capability: link.capability) == .watch else {
+            // The phone sounds this alarm itself. Any earlier wait for it is replaced.
             end(alert, fire: false)
-            trace("split watch alarm: %{public}@ stays on the phone (mode=%{public}@, reachable=%{public}@)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, defaults.watchAlarmMode.rawValue.description, link.reachableNow.description)
+            trace("split watch alarm: %{public}@ sounds on the phone now (mode=%{public}@, watch=%{public}@)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, mode.rawValue.description, String(describing: link.capability))
             return false
         }
 
-        let alarm = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: title, body: body, raisedAt: date)
+        let delay = escalationDelay
         lock.lock()
         if let episode = episodes[alert],
-           SplitWatchAlarmPolicy.escalationStep(delivery: .delivered, acknowledged: false, firstSentAt: episode.firstSentAt,
-                                                delay: escalationDelay, now: date) == .firePhone {
+           SplitWatchAlarmPolicy.escalationStep(acknowledged: false, episodeStart: episode.start, delay: delay, now: date) == .firePhone {
             // Still unanswered at its deadline, for example after iOS suspended the timer.
             lock.unlock()
             end(alert, fire: false)
@@ -92,68 +97,84 @@ final class SplitWatchAlarmCoordinator {
             return false
         }
         let isNewEpisode = episodes[alert] == nil
+        if isNewEpisode, let response = watchResponses[alert],
+           SplitWatchAlarmPolicy.responseAnswers(respondedAt: response.at, responseReadingAt: response.readingAt,
+                                                 episodeStart: date, episodeReadingAt: readingAt) {
+            lock.unlock()
+            trace("split watch alarm: %{public}@ already answered on the Watch for this reading, phone stays quiet", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue)
+            return true
+        }
+        var timer: DispatchWorkItem?
         if isNewEpisode {
-            episodes[alert] = Episode(firstSentAt: date, alarmID: alarm.id, firePhone: firePhone)
+            let item = DispatchWorkItem { [weak self] in self?.escalateIfStillOpen(alert, start: date) }
+            timer = item
+            episodes[alert] = Episode(start: date, readingAt: readingAt, firePhone: firePhone, timer: item)
         } else {
-            episodes[alert]?.alarmID = alarm.id
             episodes[alert]?.firePhone = firePhone
         }
-        let firstSentAt = episodes[alert]?.firstSentAt ?? date
+        let start = episodes[alert]?.start ?? date
         lock.unlock()
 
-        // Schedule the OS backstop before contacting the Watch, so no later failure in this app
-        // can leave both devices silent.
-        if isNewEpisode {
+        if isNewEpisode, let timer {
+            // The OS backstop first, so no later failure in this app can leave both devices silent.
             scheduleBackstop(alert, content: backstopContent,
-                             after: firstSentAt.addingTimeInterval(escalationDelay + SplitWatchAlarmPolicy.backstopGrace).timeIntervalSince(date))
+                             after: start.addingTimeInterval(delay + SplitWatchAlarmPolicy.backstopGrace).timeIntervalSince(date))
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+            trace("split watch alarm: %{public}@ left to the Watch, phone sounds in %{public}@ minutes unless answered", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, defaults.splitWatchAlarmEscalationMinutes.description)
         }
 
-        let replyLock = NSLock()
-        var answered = false
-        let finish: (Bool) -> Void = { [weak self] delivered in
-            replyLock.lock()
-            let first = !answered
-            answered = true
-            replyLock.unlock()
-            guard first else { return }
-            DispatchQueue.main.async { self?.deliveryResult(alert, alarmID: alarm.id, delivered: delivered) }
+        // Optimisation only: a reachable Watch also gets a live copy, in case its own reading is
+        // late or missing. It posts each kind once per reading. The wait above does not depend on it.
+        if link.reachableNow, let send {
+            let alarm = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: title, body: body, raisedAt: date, readingAt: readingAt)
+            send(alarm) { [log = self.log] result in
+                trace("split watch alarm: live copy of %{public}@: %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, String(describing: result))
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.deliveryReplyTimeout) { finish(false) }
-        trace("split watch alarm: sending %{public}@ to the Watch, escalation after %{public}@ minutes", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, defaults.splitWatchAlarmEscalationMinutes.description)
-        send(alarm, finish)
         return true
     }
 
     /// Settings > Alarm Types "Test on Watch": a live send only, with no episode, backstop or
-    /// escalation. The completion runs once on the main queue: true only when the Watch replied
-    /// that it posted the test notification, false on failure or after deliveryReplyTimeout.
-    func sendTest(title: String, body: String, completion: @escaping (Bool) -> Void) {
+    /// escalation. The completion runs once on the main queue with what happened.
+    func sendTest(title: String, body: String, completion: @escaping (SplitWatchTestResult) -> Void) {
         let alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
         let replyLock = NSLock()
         var answered = false
-        let finish: (Bool) -> Void = { [log = self.log] delivered in
+        let finish: (SplitWatchTestResult) -> Void = { [log = self.log] result in
             replyLock.lock()
             let first = !answered
             answered = true
             replyLock.unlock()
             guard first else { return }
-            trace("split watch alarm: test %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, delivered ? "confirmed by the Watch" : "not confirmed by the Watch")
-            DispatchQueue.main.async { completion(delivered) }
+            trace("split watch alarm: test result %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, String(describing: result))
+            DispatchQueue.main.async { completion(result) }
         }
-        guard let send else { return finish(false) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.deliveryReplyTimeout) { finish(false) }
+        guard let send else { return finish(.notReachable(reason: "no Watch connection on this iPhone")) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.liveTestReplyTimeout) { finish(.noReply) }
         trace("split watch alarm: sending a test alarm to the Watch", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
         send(alarm, finish)
     }
 
-    /// The user responded on the Watch or the phone (opened, dismissed or snoozed): stop escalating.
-    /// respondedAt is the Watch's response time; a queued response older than the current alarm
-    /// cannot cancel that alarm's escalation.
-    func userResponded(_ alert: GlucoseAlert, respondedAt: Date? = nil) {
+    /// The user responded (opened, dismissed or snoozed). respondedAt and readingAt come from a
+    /// Watch response; nil respondedAt is a response on the phone, which always answers.
+    func userResponded(_ alert: GlucoseAlert, respondedAt: Date? = nil, readingAt: Date? = nil) {
         lock.lock()
-        let firstSentAt = episodes[alert]?.firstSentAt
+        if let respondedAt, respondedAt >= (watchResponses[alert]?.at ?? .distantPast) {
+            watchResponses[alert] = Response(at: respondedAt, readingAt: readingAt)
+        }
+        guard let episode = episodes[alert] else {
+            lock.unlock()
+            return
+        }
+        let answers = respondedAt.map {
+            SplitWatchAlarmPolicy.responseAnswers(respondedAt: $0, responseReadingAt: readingAt,
+                                                  episodeStart: episode.start, episodeReadingAt: episode.readingAt)
+        } ?? true
         lock.unlock()
-        if let respondedAt, let firstSentAt, respondedAt < firstSentAt { return }
+        guard answers else {
+            trace("split watch alarm: an older Watch response does not answer the current %{public}@ alarm", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue)
+            return
+        }
         end(alert, fire: false)
     }
 
@@ -165,42 +186,21 @@ final class SplitWatchAlarmCoordinator {
     /// Run on every alarm check: a suspended app may have missed its in-app timer.
     func escalateOverdue() {
         let date = now()
+        let delay = escalationDelay
         lock.lock()
         let overdue = episodes.filter { _, episode in
-            SplitWatchAlarmPolicy.escalationStep(delivery: .delivered, acknowledged: false, firstSentAt: episode.firstSentAt,
-                                                 delay: escalationDelay, now: date) == .firePhone
+            SplitWatchAlarmPolicy.escalationStep(acknowledged: false, episodeStart: episode.start, delay: delay, now: date) == .firePhone
         }.map(\.key)
         lock.unlock()
-        overdue.forEach { end($0, fire: true) }
+        overdue.forEach {
+            trace("split watch alarm: %{public}@ unanswered past its deadline, phone sounds now", log: log, category: ConstantsLog.categoryAlertManager, type: .info, $0.rawValue)
+            end($0, fire: true)
+        }
     }
 
-    private func deliveryResult(_ alert: GlucoseAlert, alarmID: String, delivered: Bool) {
+    private func escalateIfStillOpen(_ alert: GlucoseAlert, start: Date) {
         lock.lock()
-        guard var episode = episodes[alert], episode.alarmID == alarmID else {
-            // Already answered, escalated or replaced by a newer send.
-            lock.unlock()
-            return
-        }
-        let step = SplitWatchAlarmPolicy.escalationStep(delivery: delivered ? .delivered : .failed, acknowledged: false,
-                                                        firstSentAt: episode.firstSentAt, delay: escalationDelay, now: now())
-        if case .wait(let deadline) = step {
-            episode.timer?.cancel()
-            let timer = DispatchWorkItem { [weak self] in self?.escalateIfStillOpen(alert, alarmID: alarmID) }
-            episode.timer = timer
-            episodes[alert] = episode
-            lock.unlock()
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSince(now())), execute: timer)
-            trace("split watch alarm: Watch confirmed %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue)
-            return
-        }
-        lock.unlock()
-        trace("split watch alarm: %{public}@ %{public}@, phone sounds now", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, delivered ? "reached its deadline" : "was not confirmed by the Watch")
-        end(alert, fire: step == .firePhone)
-    }
-
-    private func escalateIfStillOpen(_ alert: GlucoseAlert, alarmID: String) {
-        lock.lock()
-        let open = episodes[alert]?.alarmID == alarmID
+        let open = episodes[alert]?.start == start
         lock.unlock()
         guard open else { return }
         trace("split watch alarm: no response to %{public}@ within %{public}@ minutes, phone sounds now", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, defaults.splitWatchAlarmEscalationMinutes.description)

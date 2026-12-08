@@ -72,7 +72,13 @@ enum TextsDirectWatch {
     static var urgentHigh: String { text("directWatchUrgentHigh", "Urgent High") }
     static var snooze: String { text("directWatchSnooze", "Snooze") }
     static var alertExplanation: String {
-        text("directWatchAlertExplanation", "Thresholds follow iPhone alarm schedules. Watch alerts require collection to be running and no iPhone communication for over 60 seconds. With Watch Notifications set to Split on the iPhone, connected alarms also come to the Watch.")
+        text("directWatchAlertExplanationV2", "Thresholds follow iPhone alarm schedules. Traditional: these switches decide, and Watch alerts require collection to be running and no iPhone communication for over 60 seconds. Split (set on the iPhone): the Watch raises the iPhone's enabled glucose alarms itself whenever it collects a reading.")
+    }
+    static var splitModeExplanation: String {
+        text("directWatchSplitModeExplanation", "Split: this Watch raises Urgent Low, Low, High and Urgent High from its own readings, using the iPhone's alarm settings. Open, dismiss or snooze the alarm here, or the iPhone sounds it after %d minutes.")
+    }
+    static var notificationsNotAllowed: String {
+        text("directWatchNotificationsNotAllowed", "Notifications for xDrip are off on this Watch, so it cannot sound any alarm. Turn them on in the Watch app on iPhone > Notifications > xDrip.")
     }
     static var scheduleUnavailable: String { text("directWatchScheduleUnavailable", "Sync alarm settings from iPhone") }
     static var missedReadings: String { text("directWatchMissedReadings", "Missed Readings") }
