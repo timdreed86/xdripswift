@@ -4,6 +4,7 @@ import CoreData
 import os
 import UserNotifications
 import SwiftUI
+import UIKit
 
 /// Notification operations used by alerts and their tests.
 protocol AlertNotificationScheduling: AnyObject {
@@ -68,6 +69,12 @@ public class AlertManager: NSObject {
     }
 
     private var activeAlarm: AlarmPlayback?
+
+    /// Sound started by an Alarm Type test (Settings). Never an alarm: any real alarm replaces it.
+    private var testAlarmCycleID: String?
+
+    /// When the app last played an overdue Missed Reading alarm itself (Override Mute).
+    private var overdueMissedReadingSoundedAt: Date?
     private var alarmConfigurationObserver: NSObjectProtocol?
 
     var protectedAlarmNotificationIdentifier: String? {
@@ -192,6 +199,8 @@ public class AlertManager: NSObject {
                 // Only clear pending alerts when we can rebuild them from a fresh reading.
                 // Otherwise a stale reading would cancel the planned missed reading alert, including its snooze.
                 removePendingAlertsPreservingPlayback()
+                // A new reading ends a missed reading: stop its in-app sound, if still playing.
+                stopAlarmSound(alertKind: .missedreading)
 
                 // reading is maxAgeOfLastBgReadingInSeconds seconds old, let's check the alerts
                 // need to call checkAlert
@@ -345,7 +354,12 @@ public class AlertManager: NSObject {
     /// Resolves the user-facing Alarm Type sound name to its bundled sound file.
     /// Nil means the default iOS sound and an empty string means no sound.
     func resolvedSoundFileName(for alertType: AlertType) -> String? {
-        guard let configuredName = alertType.soundname else { return nil }
+        Self.resolvedSoundFileName(soundName: alertType.soundname)
+    }
+
+    /// Same as resolvedSoundFileName(for:), for an Alarm Type sound name that may not be saved yet.
+    static func resolvedSoundFileName(soundName: String?) -> String? {
+        guard let configuredName = soundName else { return nil }
         guard !configuredName.isEmpty else { return "" }
 
         for sound in ConstantsSounds.allCases {
@@ -800,6 +814,7 @@ public class AlertManager: NSObject {
             if content != nil && expectedCycleID == nil && active.repeats { return }
         }
         activeAlarm = nil
+        testAlarmCycleID = nil
         soundPlayer?.stopPlaying()
     }
 
@@ -821,6 +836,11 @@ public class AlertManager: NSObject {
     /// The Watch reports that the user opened, dismissed or snoozed one of its glucose alarms.
     /// A Watch snooze uses this alarm's configured snooze period, as the phone's Snooze action does.
     func receiveWatchAlarmAck(_ ack: DirectWatchSplitAlarmAck) {
+        guard !ack.isTest else {
+            // A response to an Alarm Type test: no snooze and no change to any Split Watch alarm.
+            trace("in receiveWatchAlarmAck, response to a test alarm ignored", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
+            return
+        }
         guard let alertKind = AlertKind(splitWatchAlert: ack.alert) else { return }
         trace("in receiveWatchAlarmAck, Watch %{public}@ alert '%{public}@'", log: log, category: ConstantsLog.categoryAlertManager, type: .info, ack.snoozed ? "snoozed" : "acknowledged", alertKind.descriptionForLogging())
         splitWatchAlarms?.userResponded(ack.alert, respondedAt: ack.at)
@@ -871,6 +891,169 @@ public class AlertManager: NSObject {
             backstop.sound = .default
         }
         return backstop
+    }
+
+    // MARK: - Overdue Missed Reading with Override Mute
+
+    /// The Missed Reading alarm is a scheduled notification with the sound inside it, so the Silent
+    /// switch silences it. The app is still woken while readings are missing (a transmitter that
+    /// connects without glucose, a heartbeat). Each wake asks whether the app should sound it.
+    /// True when the alarm is overdue (now >= last reading + delay), not snoozed, and the app has not
+    /// already sounded it in this cycle: at most once per delay period, and again only after that.
+    static func overdueMissedReadingShouldSound(now: Date, lastReadingAt: Date, delayInMinutes: Int,
+                                                lastSoundedAt: Date?, snoozed: Bool) -> Bool {
+        guard delayInMinutes > 0, !snoozed else { return false }
+        let period = TimeInterval(delayInMinutes * 60)
+        guard now >= lastReadingAt.addingTimeInterval(period) else { return false }
+        // A sound for an earlier gap (before the latest reading) does not count.
+        guard let lastSoundedAt, lastSoundedAt >= lastReadingAt, lastSoundedAt <= now else { return true }
+        return now >= lastSoundedAt.addingTimeInterval(period)
+    }
+
+    /// Plays an overdue Missed Reading alarm through the app's sound player when its Alarm Type has
+    /// Override Mute on, the same way an immediate alarm sounds (presentImmediateSound: Missed
+    /// Reading never repeats; vibrates once if Vibrate is on). The scheduled notification stays as
+    /// the backstop. Tapping or snoozing that notification, opening the app or a new reading stops it.
+    /// - returns: true if the sound was started
+    @discardableResult
+    func soundOverdueMissedReadingIfNeeded(now: Date = Date()) -> Bool {
+        let alertMayFire = UserDefaults.standard.isMaster || UserDefaults.standard.followerBackgroundKeepAliveType != .disabled
+        guard alertMayFire else { return false }
+        if let snoozeAll = UserDefaults.standard.snoozeAllAlertsUntilDate, snoozeAll > now { return false }
+        guard let lastBgReading = bgReadingsAccessor.getLatestBgReadings(limit: 1, howOld: nil, forSensor: nil, ignoreRawData: true, ignoreCalculatedValue: false).first else { return false }
+        let (entry, _) = alertEntriesAccessor.getCurrentAndNextAlertEntry(forAlertKind: .missedreading, forWhen: now, alertTypesAccessor: alertTypesAccessor)
+        let alertType = entry.alertType
+        guard !entry.isDisabled, alertType.enabled, alertType.overridemute else { return false }
+        guard Self.overdueMissedReadingShouldSound(now: now, lastReadingAt: lastBgReading.timeStamp, delayInMinutes: Int(entry.value),
+                                                   lastSoundedAt: overdueMissedReadingSoundedAt,
+                                                   snoozed: getSnoozeParameters(alertKind: .missedreading).getSnoozeValue().isSnoozed) else { return false }
+        // As in checkAlertAndFire: the app cannot play the default iOS sound, so it plays the xDrip sound.
+        let soundFileName = resolvedSoundFileName(for: alertType) ?? "xdripalert.aif"
+        guard soundFileName != "" else { return false }
+        overdueMissedReadingSoundedAt = now
+        trace("in soundOverdueMissedReadingIfNeeded, missed reading overdue by %{public}@ minutes, playing alarm sound (Override Mute)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, troubleshooting: .standard(.alert(kindRawValue: AlertKind.missedreading.rawValue, activity: .raised)), Int(now.timeIntervalSince(lastBgReading.timeStamp) / 60 - Double(entry.value)).description)
+        presentImmediateSound(alertKind: .missedreading, alertType: alertType, entry: entry, soundFileName: soundFileName, content: UNMutableNotificationContent())
+        if alertType.vibrate {
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
+        return true
+    }
+
+    // MARK: - Alarm Type tests (Settings > Alarm Types)
+
+    static let testAlarmNotificationIdentifier = "xDripAlarmTypeTest"
+
+    /// A test sound played by the app (Override Mute on) stops by itself after this time.
+    static let testAlarmMaximumPlaybackSeconds: TimeInterval = 30
+
+    /// The Alarm Type values a test uses. The editor passes its draft, so unsaved changes can be tested.
+    struct TestAlarmSettings: Equatable {
+        let name: String
+        let soundName: String?
+        let overrideMute: Bool
+        let repeatSound: Bool
+        let vibrate: Bool
+    }
+
+    /// How a real immediate alarm with these settings sounds (see checkAlertAndFire and presentImmediateSound).
+    enum TestAlarmSound: Equatable {
+        /// "No Sound" selected: vibration only, if enabled.
+        case none
+        /// Override Mute on: the app plays the file (ignores the Silent switch), the notification has no sound.
+        case player(fileName: String, repeats: Bool)
+        /// Override Mute off: the sound is in the notification. nil is the default iOS sound.
+        case notification(fileName: String?)
+    }
+
+    static func testAlarmSound(for settings: TestAlarmSettings) -> TestAlarmSound {
+        let fileName = resolvedSoundFileName(soundName: settings.soundName)
+        if fileName == "" { return .none }
+        // As in checkAlertAndFire: the app cannot play the default iOS sound, so it plays the xDrip sound.
+        if settings.overrideMute { return .player(fileName: fileName ?? "xdripalert.aif", repeats: settings.repeatSound) }
+        return .notification(fileName: fileName)
+    }
+
+    /// Settings > Alarm Types "Test on iPhone". After delay (so the user can lock the phone), posts
+    /// "TEST: <name>" and sounds it as a real immediate alarm with these settings would.
+    /// It does not change snoozes, the active alarm or Split Watch notifications.
+    func testAlarmOnPhone(_ settings: TestAlarmSettings, after delay: TimeInterval) {
+        trace("in testAlarmOnPhone, test alarm in %{public}@ seconds", log: log, category: ConstantsLog.categoryAlertManager, type: .info, Int(delay).description)
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "xDripAlarmTypeTest") {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.fireTestAlarm(settings)
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
+    }
+
+    /// Posts the test notification now. A sound the app plays stops after
+    /// testAlarmMaximumPlaybackSeconds, when the notification is opened, or when a real alarm sounds.
+    func fireTestAlarm(_ settings: TestAlarmSettings) {
+        let content = UNMutableNotificationContent()
+        content.title = Texts_AlertTypeSettingsView.testAlarmNotificationTitle + settings.name
+        content.body = Texts_AlertTypeSettingsView.testAlarmNotificationBody
+
+        switch Self.testAlarmSound(for: settings) {
+        case .none:
+            break
+        case .notification(let fileName):
+            content.sound = fileName.map { UNNotificationSound(named: UNNotificationSoundName($0)) } ?? .default
+        case .player(let fileName, let repeats):
+            if activeAlarm != nil {
+                // Never interrupt a real alarm for a test.
+                trace("in fireTestAlarm, a real alarm is sounding, test sound not played", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
+            } else if let soundPlayer {
+                let cycleID = UUID().uuidString
+                testAlarmCycleID = cycleID
+                let repeatVibration: (() -> Void)? = settings.vibrate ? { AudioServicesPlaySystemSound(kSystemSoundID_Vibrate) } : nil
+                soundPlayer.playSound(soundFileName: fileName, repeatSound: repeats, repeatVibration: repeatVibration) { [weak self] in
+                    guard let self, self.testAlarmCycleID == cycleID else { return }
+                    self.testAlarmCycleID = nil
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.testAlarmMaximumPlaybackSeconds) { [weak self] in
+                    self?.stopTestAlarm(cycleID: cycleID)
+                }
+            }
+        }
+
+        uNUserNotificationCenter.add(UNNotificationRequest(identifier: Self.testAlarmNotificationIdentifier, content: content, trigger: nil)) { [weak self] error in
+            guard let self else { return }
+            trace("in fireTestAlarm, test notification %{public}@ %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: error == nil ? .info : .error, error == nil ? "posted" : "failed", error?.localizedDescription ?? "")
+        }
+
+        if settings.vibrate {
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
+    }
+
+    /// Stops the test sound, unless a real alarm has taken over the player. A cycleID stops only that test.
+    func stopTestAlarm(cycleID: String? = nil) {
+        guard let current = testAlarmCycleID, cycleID == nil || cycleID == current else { return }
+        testAlarmCycleID = nil
+        guard activeAlarm == nil else { return }
+        soundPlayer?.stopPlaying()
+    }
+
+    var isTestAlarmSounding: Bool { testAlarmCycleID != nil }
+
+    /// Settings > Alarm Types "Test on Watch". After delay, sends a test alarm over the live Watch
+    /// link that Split mode uses. The completion runs on the main queue: true when the Watch
+    /// confirmed it posted the notification. Responses to it on the Watch are ignored.
+    func testAlarmOnWatch(name: String, after delay: TimeInterval, completion: @escaping (Bool) -> Void) {
+        guard let splitWatchAlarms else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let title = Texts_AlertTypeSettingsView.testAlarmNotificationTitle + name
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            splitWatchAlarms.sendTest(title: title, body: Texts_AlertTypeSettingsView.testAlarmNotificationBody, completion: completion)
+        }
     }
 
     // MARK: - private helper functions

@@ -839,4 +839,98 @@ final class RepeatingAlarmTests: XCTestCase {
         XCTAssertEqual(restored.soundname, "Old sound")
         XCTAssertFalse(restored.repeatSound)
     }
+
+    // MARK: - Alarm Type tests (Settings > Alarm Types)
+
+    private final class NotificationSpy: AlertNotificationScheduling {
+        var added: [UNNotificationRequest] = []
+        func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?) {
+            added.append(request)
+            completionHandler?(nil)
+        }
+        func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {}
+        func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {}
+    }
+
+    private func testSettings(sound: String? = "xDrip", overrideMute: Bool, repeatSound: Bool = true) -> AlertManager.TestAlarmSettings {
+        AlertManager.TestAlarmSettings(name: "Loud", soundName: sound, overrideMute: overrideMute, repeatSound: repeatSound, vibrate: false)
+    }
+
+    func testTestAlarmSoundMatchesARealImmediateAlarm() {
+        let xDripFile = AlertManager.resolvedSoundFileName(soundName: "xDrip")
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(sound: "", overrideMute: true)), .none)
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(sound: "", overrideMute: false)), .none)
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(sound: nil, overrideMute: true)), .player(fileName: "xdripalert.aif", repeats: true))
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(sound: nil, overrideMute: false)), .notification(fileName: nil))
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(overrideMute: true, repeatSound: false)), .player(fileName: xDripFile ?? "", repeats: false))
+        XCTAssertEqual(AlertManager.testAlarmSound(for: testSettings(overrideMute: false)), .notification(fileName: xDripFile))
+    }
+
+    func testTestAlarmWithOverrideMutePlaysInAppAndLeavesAlarmStateAlone() {
+        let core = CoreDataManager(inMemoryModelName: "xdrip")
+        let h = AudioHarness()
+        let center = NotificationSpy()
+        let manager = AlertManager(coreDataManager: core, soundPlayer: h.sound, notificationCenter: center)
+        defer { manager.stopAlarmSound() }
+        manager.fireTestAlarm(testSettings(overrideMute: true))
+        h.activate()
+        XCTAssertTrue(h.sound.isPlaying())
+        XCTAssertEqual(h.players[0].numberOfLoops, -1, "Repeat Sound is respected")
+        XCTAssertTrue(manager.isTestAlarmSounding)
+        XCTAssertNil(manager.protectedAlarmNotificationIdentifier, "a test is never the active alarm")
+        XCTAssertEqual(center.added.count, 1)
+        XCTAssertEqual(center.added[0].identifier, AlertManager.testAlarmNotificationIdentifier)
+        XCTAssertNil(center.added[0].content.sound, "the app plays the sound, not the notification")
+        XCTAssertTrue(center.added[0].content.title.hasSuffix("Loud"))
+        XCTAssertFalse(AlertKind.allCases.contains { manager.getSnoozeParameters(alertKind: $0).getSnoozeValue().isSnoozed })
+        manager.stopTestAlarm(cycleID: "an older test")
+        XCTAssertTrue(h.sound.isPlaying())
+        manager.stopTestAlarm()
+        XCTAssertFalse(h.sound.isPlaying())
+        XCTAssertFalse(manager.isTestAlarmSounding)
+        withExtendedLifetime(core) {}
+    }
+
+    func testTestAlarmWithoutOverrideMuteCarriesTheSoundInTheNotification() {
+        let core = CoreDataManager(inMemoryModelName: "xdrip")
+        let h = AudioHarness()
+        let center = NotificationSpy()
+        let manager = AlertManager(coreDataManager: core, soundPlayer: h.sound, notificationCenter: center)
+        manager.fireTestAlarm(testSettings(overrideMute: false))
+        XCTAssertTrue(h.players.isEmpty)
+        XCTAssertFalse(manager.isTestAlarmSounding)
+        XCTAssertNotNil(center.added.first?.content.sound)
+        withExtendedLifetime(core) {}
+    }
+
+    func testRealAlarmReplacesATestAndATestNeverInterruptsARealAlarm() {
+        let (core, manager, type, h) = setupAlarm()
+        defer { manager.stopAlarmSound() }
+        manager.fireTestAlarm(testSettings(overrideMute: true))
+        h.activate()
+        present(manager, type, .verylow)
+        h.activate()
+        XCTAssertFalse(manager.isTestAlarmSounding)
+        XCTAssertEqual(h.players.count, 2)
+        manager.stopTestAlarm()
+        XCTAssertTrue(h.sound.isPlaying(), "stopping a test never stops a real alarm")
+        manager.fireTestAlarm(testSettings(overrideMute: true))
+        XCTAssertEqual(h.players.count, 2, "no test sound while a real alarm sounds")
+        XCTAssertFalse(manager.isTestAlarmSounding)
+        withExtendedLifetime(core) {}
+    }
+
+    func testEditorShowsTestRowsOnlyWithAnAlertManager() {
+        let (core, manager, type, h) = setupAlarm()
+        defer { h.sound.stopPlaying() }
+        let plain = AlertTypeEditorViewModel(alertType: type, coreDataManager: core, soundPlayer: h.sound, close: {})
+        XCTAssertFalse(plain.rows.contains(.testOnPhone))
+        let editor = AlertTypeEditorViewModel(alertType: type, coreDataManager: core, soundPlayer: h.sound, alertManager: manager, close: {})
+        XCTAssertTrue(editor.rows.contains(.testOnPhone))
+        XCTAssertTrue(editor.rows.contains(.testOnWatch))
+        editor.overrideMute = false
+        XCTAssertEqual(editor.testSettings, AlertManager.TestAlarmSettings(name: type.name, soundName: type.soundname, overrideMute: false,
+                                                                           repeatSound: type.repeatSound, vibrate: type.vibrate))
+        XCTAssertTrue(editor.hasChanges, "the draft is tested, not the saved type")
+    }
 }

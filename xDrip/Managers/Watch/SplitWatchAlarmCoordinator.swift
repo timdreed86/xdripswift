@@ -124,6 +124,28 @@ final class SplitWatchAlarmCoordinator {
         return true
     }
 
+    /// Settings > Alarm Types "Test on Watch": a live send only, with no episode, backstop or
+    /// escalation. The completion runs once on the main queue: true only when the Watch replied
+    /// that it posted the test notification, false on failure or after deliveryReplyTimeout.
+    func sendTest(title: String, body: String, completion: @escaping (Bool) -> Void) {
+        let alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
+        let replyLock = NSLock()
+        var answered = false
+        let finish: (Bool) -> Void = { [log = self.log] delivered in
+            replyLock.lock()
+            let first = !answered
+            answered = true
+            replyLock.unlock()
+            guard first else { return }
+            trace("split watch alarm: test %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, delivered ? "confirmed by the Watch" : "not confirmed by the Watch")
+            DispatchQueue.main.async { completion(delivered) }
+        }
+        guard let send else { return finish(false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.deliveryReplyTimeout) { finish(false) }
+        trace("split watch alarm: sending a test alarm to the Watch", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
+        send(alarm, finish)
+    }
+
     /// The user responded on the Watch or the phone (opened, dismissed or snoozed): stop escalating.
     /// respondedAt is the Watch's response time; a queued response older than the current alarm
     /// cannot cancel that alarm's escalation.

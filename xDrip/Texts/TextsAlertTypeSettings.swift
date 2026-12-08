@@ -36,6 +36,26 @@ class Texts_AlertTypeSettingsView {
     
     static let previewAlert = NSLocalizedString("alerttypesettingsview_previewalert", tableName: filename, bundle: .main, value: "Preview Alert", comment: "Play or pause the current alarm sound")
 
+    static let testSectionTitle = NSLocalizedString("alerttypesettingsview_testsection", tableName: filename, bundle: .main, value: "Test This Alarm", comment: "Section header for the buttons that test an alarm type on the iPhone and on the Watch")
+
+    static let testOnPhone = NSLocalizedString("alerttypesettingsview_testonphone", tableName: filename, bundle: .main, value: "Test on iPhone", comment: "Button that raises a test alarm with this alarm type on the iPhone")
+
+    static let testOnWatch = NSLocalizedString("alerttypesettingsview_testonwatch", tableName: filename, bundle: .main, value: "Test on Watch", comment: "Button that sends a test alarm with this alarm type to the Apple Watch")
+
+    static let testOnPhoneScheduled = NSLocalizedString("alerttypesettingsview_testonphonescheduled", tableName: filename, bundle: .main, value: "Test alarm in 5 seconds. You can lock the iPhone now.", comment: "Shown after tapping Test on iPhone")
+
+    static let testOnWatchSending = NSLocalizedString("alerttypesettingsview_testonwatchsending", tableName: filename, bundle: .main, value: "Sending to the Watch in 5 seconds…", comment: "Shown after tapping Test on Watch, while waiting for the Watch")
+
+    static let testOnWatchDelivered = NSLocalizedString("alerttypesettingsview_testonwatchdelivered", tableName: filename, bundle: .main, value: "Delivered to Watch", comment: "Shown when the Watch confirmed it showed the test alarm")
+
+    static let testOnWatchNotReachable = NSLocalizedString("alerttypesettingsview_testonwatchnotreachable", tableName: filename, bundle: .main, value: "Watch not reachable — open xDrip on the Watch and try again", comment: "Shown when the Watch did not confirm the test alarm within 15 seconds")
+
+    static let testFooter = NSLocalizedString("alerttypesettingsview_testfooter", tableName: filename, bundle: .main, value: "Uses the settings above, including unsaved changes. A test does not snooze or change any alarm.", comment: "Footer below the alarm type test buttons")
+
+    static let testAlarmNotificationTitle = NSLocalizedString("alerttypesettingsview_testnotificationtitle", tableName: filename, bundle: .main, value: "TEST: ", comment: "Start of the title of a test alarm notification, followed by the alarm type name")
+
+    static let testAlarmNotificationBody = NSLocalizedString("alerttypesettingsview_testnotificationbody", tableName: filename, bundle: .main, value: "This is a test alarm. Nothing is snoozed or changed.", comment: "Body of a test alarm notification")
+
     static let alertTypeRepeatSound = NSLocalizedString("alerttypesettingsview_repeatsound", tableName: filename, bundle: .main, value: "Repeat Sound", comment: "Repeat immediate alarm audio until acknowledged")
 
     static let alertTypeSound: String = {

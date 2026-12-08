@@ -1371,6 +1371,11 @@ import WatchKit
     /// escalation and, for a snooze, snoozes the same alarm on the phone.
     func respondToAlarm(kind: String?, alarmID: String?, snoozed: Bool) {
         guard let kind, let alert = DirectWatchAlertPolicy.GlucoseAlert(rawValue: kind) else { return }
+        guard !DirectWatchSplitAlarm.isTestID(alarmID) else {
+            // A test from the phone's Alarm Types settings: no local snooze, nothing to tell the phone.
+            log("Test alarm response ignored, snoozed=\(snoozed)")
+            return
+        }
         if snoozed {
             // Keep the Watch quiet while the phone is away. The phone answers with its own period.
             alarmSnoozes.until[alert] = max(alarmSnoozes.until[alert] ?? .distantPast,

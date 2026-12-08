@@ -979,6 +979,7 @@ import AppIntents
         bluetoothPeripheralManager = BluetoothPeripheralManager(coreDataManager: coreDataManager, cgmTransmitterDelegate: self, messageHandler: { title, message in
             self.presentAlert(title: title, message: message)
         }, heartBeatFunction: {
+            self.soundOverdueMissedReadingIfNeeded()
             self.loopFollowManager?.getReading()
             self.nightscoutFollowManager?.download()
             self.libreLinkUpFollowManager?.download()
@@ -990,6 +991,9 @@ import AppIntents
         }, cgmTransmitterInfoChanged: cgmTransmitterInfoChanged, connectionPresentationChanged: { [weak self] in
             self?.publishRootHomeState()
         })
+        bluetoothPeripheralManager?.peripheralDidConnect = { [weak self] in
+            self?.soundOverdueMissedReadingIfNeeded()
+        }
         
         // to initialize UserDefaults.standard.transmitterTypeAsString
         cgmTransmitterInfoChanged()
@@ -1034,6 +1038,15 @@ import AppIntents
             alertManager?.receiveWatchAlarmAck(ack)
         }
         
+    }
+
+    /// Missed Reading with Override Mute: the app plays an overdue alarm itself whenever it is woken
+    /// (transmitter connect, status packet, heartbeat), because its scheduled notification follows
+    /// the Silent switch. AlertManager limits this to once per missed-reading cycle.
+    private func soundOverdueMissedReadingIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            self?.alertManager?.soundOverdueMissedReadingIfNeeded()
+        }
     }
 
     private func checkNotLoopingAlertWithLatestDeviceStatus() {
@@ -3210,6 +3223,7 @@ extension RootApplicationCoordinator: @preconcurrency CGMTransmitterDelegate {
     }
 
     func cgmTransmitterInfoReceived(glucoseData: inout [GlucoseData], transmitterBatteryInfo: TransmitterBatteryInfo?, sensorAge: TimeInterval?) {
+        soundOverdueMissedReadingIfNeeded()
         // use the packet timestamp, as delayed readings must not move the warm-up end time
         let sensorStartDate = sensorAge.flatMap { age in
             age.isFinite && age >= 0 ? (glucoseData.map { $0.timeStamp }.max() ?? Date()).addingTimeInterval(-age) : nil
@@ -3317,6 +3331,7 @@ extension RootApplicationCoordinator: @preconcurrency CGMTransmitterDelegate {
     }
 
     func sensorHealthEventOccurred(_ event: CGMSensorHealthEvent) {
+        soundOverdueMissedReadingIfNeeded()
         guard UserDefaults.standard.isMaster else { return }
 
         sensorHealthIssueManager.report(
@@ -3373,6 +3388,10 @@ extension RootApplicationCoordinator: @preconcurrency UNUserNotificationCenterDe
             // banner avoids showing the same title and message twice. A terminal failure remains
             // a real alarm, so it may still make its one-off sound and remain in Notification Center.
             completionHandler(isTerminal ? [.sound, .list] : [])
+        } else if notification.request.identifier == AlertManager.testAlarmNotificationIdentifier {
+            // Alarm Type test (Settings): show it as a real alarm would appear. .sound only plays a
+            // sound the notification carries (Override Mute off); the app plays its own otherwise.
+            completionHandler([.banner, .list, .sound])
             // this will verify if it concerns an alert notification, if not pickerviewData will be nil
         } else if let pickerViewData = alertManager?.userNotificationCenter(center, willPresent: notification, withCompletionHandler: completionHandler) {
             presentPicker(pickerViewData)
@@ -3425,6 +3444,9 @@ extension RootApplicationCoordinator: @preconcurrency UNUserNotificationCenterDe
             // active banner behind and make the notification and banner behave like separate
             // alerts. The in-app banner remains the single route to the relevant detail view.
             rootTabStateModel?.showHomeForSensorHealthNotification()
+        } else if response.notification.request.identifier == AlertManager.testAlarmNotificationIdentifier {
+            // Alarm Type test: tapping or dismissing it stops its sound. Nothing else is changed.
+            alertManager?.stopTestAlarm()
         } else {
             // it's not an initial calibration request notification that the user clicked, by calling alertManager?.userNotificationCenter, we check if it was an alert notification that was clicked and if yes pickerViewData will have the list of alert snooze values
             if let pickerViewData = alertManager?.userNotificationCenter(center, didReceive: response) {

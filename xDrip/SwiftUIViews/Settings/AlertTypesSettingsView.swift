@@ -79,6 +79,8 @@ enum AlertTypeEditorSetting: Int, CaseIterable {
     case overrideMute
     case repeatSound
     case previewAlert
+    case testOnPhone
+    case testOnWatch
     case snoozeViaNotification
     case defaultSnoozePeriod
 }
@@ -114,6 +116,14 @@ final class AlertTypeEditorViewModel: ObservableObject {
     @Published private(set) var isPreviewPlaying = false
     private var previewIsPaused = false
 
+    /// Raises test alarms. Nil in previews and tests that do not need it; the test rows are then hidden.
+    private let alertManager: AlertManager?
+    /// Seconds between tapping a test button and the test alarm, so the user can lock the phone.
+    static let testDelay: TimeInterval = 5
+    @Published private(set) var phoneTestStatus: String?
+    @Published private(set) var watchTestStatus: String?
+    @Published private(set) var isWatchTestRunning = false
+
     private struct Snapshot: Equatable {
         let enabled: Bool
         let name: String
@@ -142,11 +152,13 @@ final class AlertTypeEditorViewModel: ObservableObject {
         alertType: AlertType?,
         coreDataManager: CoreDataManager,
         soundPlayer: SoundPlayer? = nil,
+        alertManager: AlertManager? = nil,
         close: @escaping () -> Void
     ) {
         // Keep edits in the draft until Save is tapped.
         self.alertType = alertType
         self.coreDataManager = coreDataManager
+        self.alertManager = alertManager
         if let soundPlayer {
             self.soundPlayer = soundPlayer
         } else {
@@ -171,7 +183,11 @@ final class AlertTypeEditorViewModel: ObservableObject {
     var rows: [AlertTypeEditorSetting] {
         guard enabled else { return [.enabled, .name] }
         return AlertTypeEditorSetting.allCases.filter {
-            $0 != .repeatSound || (overrideMute && soundName != "")
+            switch $0 {
+            case .repeatSound: return overrideMute && soundName != ""
+            case .testOnPhone, .testOnWatch: return alertManager != nil
+            default: return true
+            }
         }
     }
 
@@ -279,6 +295,12 @@ final class AlertTypeEditorViewModel: ObservableObject {
         case .previewAlert:
             togglePreview()
 
+        case .testOnPhone:
+            testOnPhone()
+
+        case .testOnWatch:
+            testOnWatch()
+
         case .enabled, .vibrate, .overrideMute, .repeatSound, .snoozeViaNotification, .defaultSnoozePeriod:
             break
         }
@@ -298,6 +320,10 @@ final class AlertTypeEditorViewModel: ObservableObject {
             return Texts_AlertTypeSettingsView.alertTypeSound
         case .previewAlert:
             return Texts_AlertTypeSettingsView.previewAlert
+        case .testOnPhone:
+            return Texts_AlertTypeSettingsView.testOnPhone
+        case .testOnWatch:
+            return Texts_AlertTypeSettingsView.testOnWatch
         case .repeatSound:
             return Texts_AlertTypeSettingsView.alertTypeRepeatSound
         case .overrideMute:
@@ -325,6 +351,10 @@ final class AlertTypeEditorViewModel: ObservableObject {
             return Texts_AlertTypeSettingsView.alertTypeDefaultIOSSound
         case .defaultSnoozePeriod:
             return snoozePeriodLabel
+        case .testOnPhone:
+            return phoneTestStatus
+        case .testOnWatch:
+            return watchTestStatus
         case .vibrate, .overrideMute, .repeatSound, .previewAlert, .snoozeViaNotification:
             return nil
         }
@@ -444,6 +474,42 @@ final class AlertTypeEditorViewModel: ObservableObject {
         }
     }
 
+    /// The draft values, so a test sounds exactly as this alarm type would after Save.
+    var testSettings: AlertManager.TestAlarmSettings {
+        AlertManager.TestAlarmSettings(name: name, soundName: soundName, overrideMute: overrideMute,
+                                       repeatSound: repeatSound && !usedOnlyByNonRepeatingAlarms, vibrate: vibrate)
+    }
+
+    /// Missed Reading (and the one-off sensor alarms) never repeat in the app, whatever Repeat Sound
+    /// says. A type used only by those alarms is tested the same way.
+    private var usedOnlyByNonRepeatingAlarms: Bool {
+        let kinds = (alertType?.alertEntries as? Set<AlertEntry> ?? []).compactMap { AlertKind(rawValue: Int($0.alertkind)) }
+        return !kinds.isEmpty && kinds.allSatisfy { $0 == .missedreading || $0 == .sensorTransmitterFailure || $0.isSensorExpiryReminder }
+    }
+
+    /// A real local notification on this phone after testDelay, sounding as a real immediate alarm.
+    func testOnPhone() {
+        guard let alertManager, enabled else { return }
+        stopSoundPlayerIfPlaying()
+        alertManager.testAlarmOnPhone(testSettings, after: Self.testDelay)
+        phoneTestStatus = Texts_AlertTypeSettingsView.testOnPhoneScheduled
+    }
+
+    /// Sends a test alarm to the Watch after testDelay over the live Split mode link and shows the result.
+    func testOnWatch() {
+        guard let alertManager, enabled, !isWatchTestRunning else { return }
+        stopSoundPlayerIfPlaying()
+        isWatchTestRunning = true
+        watchTestStatus = Texts_AlertTypeSettingsView.testOnWatchSending
+        alertManager.testAlarmOnWatch(name: name, after: Self.testDelay) { [weak self] delivered in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isWatchTestRunning = false
+                self.watchTestStatus = delivered ? Texts_AlertTypeSettingsView.testOnWatchDelivered : Texts_AlertTypeSettingsView.testOnWatchNotReachable
+            }
+        }
+    }
+
     /// Stops a preview sound before another sound is played or the picker closes.
     func stopSoundPlayerIfPlaying() {
         soundPlayer.stopPlaying()
@@ -460,6 +526,7 @@ struct AlertTypeEditorView: View {
     init(
         alertType: AlertType?,
         coreDataManager: CoreDataManager,
+        alertManager: AlertManager? = nil,
         close: @escaping () -> Void
     ) {
         self.close = close
@@ -468,6 +535,7 @@ struct AlertTypeEditorView: View {
         _viewModel = StateObject(wrappedValue: AlertTypeEditorViewModel(
             alertType: alertType,
             coreDataManager: coreDataManager,
+            alertManager: alertManager,
             close: close
         ))
     }
@@ -482,6 +550,13 @@ struct AlertTypeEditorView: View {
                 Section(header: Text(Texts_AlertTypeSettingsView.alertTypeSound)) {
                     ForEach(viewModel.rows.filter { [.vibrate, .soundName, .overrideMute, .repeatSound, .previewAlert].contains($0) }, id: \.rawValue) { setting in
                         row(for: setting)
+                    }
+                }
+                if viewModel.rows.contains(.testOnPhone) {
+                    Section(header: Text(Texts_AlertTypeSettingsView.testSectionTitle),
+                            footer: Text(Texts_AlertTypeSettingsView.testFooter)) {
+                        row(for: .testOnPhone)
+                        row(for: .testOnWatch)
                     }
                 }
                 Section(header: Text(Texts_Alerts.snooze)) {
@@ -592,6 +667,24 @@ struct AlertTypeEditorView: View {
                 icon: SettingsIcon(symbolName: viewModel.isPreviewPlaying ? "pause.fill" : "play.fill", color: .accentColor),
                 action: viewModel.togglePreview
             )
+
+        case .testOnPhone, .testOnWatch:
+            VStack(alignment: .leading, spacing: 4) {
+                SettingsStaticRowView(
+                    title: viewModel.title(for: setting),
+                    detail: nil,
+                    isEnabled: setting == .testOnWatch ? !viewModel.isWatchTestRunning : true,
+                    showsDisclosure: false,
+                    titleColor: .accentColor,
+                    icon: SettingsIcon(symbolName: setting == .testOnPhone ? "iphone.radiowaves.left.and.right" : "applewatch.radiowaves.left.and.right", color: .accentColor),
+                    action: { viewModel.select(setting) }
+                )
+                if let status = viewModel.detail(for: setting) {
+                    Text(status)
+                        .font(.footnote)
+                        .foregroundStyle(ConstantsAppColors.rowDetailText)
+                }
+            }
 
         case .snoozeViaNotification:
             Toggle(isOn: $viewModel.snooze) {

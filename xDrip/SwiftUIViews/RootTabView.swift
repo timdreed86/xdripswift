@@ -553,6 +553,7 @@ struct RootTabView: View {
                         SettingsNavigationView(
                             coreDataManager: dependencies.coreDataManager,
                             soundPlayer: dependencies.soundPlayer,
+                            alertManager: dependencies.alertManager,
                             selectedFollowerActions: dependencies.selectedFollowerActions,
                             dexcomShareUploadActions: dependencies.dexcomShareUploadActions,
                             incomingBackupRequest: stateModel.incomingBackupRequest,
