@@ -11,11 +11,14 @@ concurrency:
   group: split-alarms-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  XCODE_FLAGS: CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=
+
 jobs:
   test:
     name: Unit tests (xdrip) + watch build
     runs-on: macos-26-intel
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: Select Xcode version
         run: sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
@@ -24,39 +27,57 @@ jobs:
         with:
           submodules: recursive
 
-      - name: List simulators
-        run: xcrun simctl list devices available | grep -E "iPhone|Watch" | head -20
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          xcrun simctl list runtimes
+          DEST_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in devices if "iOS" in k), key=lambda k: [int(p) for p in k.rsplit("iOS-", 1)[-1].split("-")])
+          for runtime in reversed(ios):
+              phones = [d for d in devices[runtime] if d["name"].startswith("iPhone")]
+              if phones:
+                  print(phones[0]["udid"]); break
+          ')
+          echo "Simulator: $DEST_ID"
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Unit tests (xdrip scheme, iOS simulator)
+      - name: Build for testing (xdrip scheme)
         run: |
           set +e
           mkdir -p build
-          DEST_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; ids=[x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")]; print(ids[-1])')
-          echo "Simulator: $DEST_ID"
-          xcodebuild test \
-            -workspace xdrip.xcworkspace \
-            -scheme xdrip \
-            -destination "id=$DEST_ID" \
-            -derivedDataPath build/dd \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+          xcodebuild build-for-testing -workspace xdrip.xcworkspace -scheme xdrip \
+            -destination "id=${{ steps.sim.outputs.id }}" -derivedDataPath build/dd $XCODE_FLAGS \
+            > build/xdrip-build.log 2>&1
+          rc=$?
+          grep -E "error:|\*\* (TEST )?BUILD" build/xdrip-build.log | head -100
+          [ $rc -ne 0 ] && tail -60 build/xdrip-build.log
+          exit $rc
+
+      - name: Unit tests (xdrip scheme)
+        timeout-minutes: 60
+        run: |
+          set +e
+          xcodebuild test-without-building -workspace xdrip.xcworkspace -scheme xdrip \
+            -destination "id=${{ steps.sim.outputs.id }}" -derivedDataPath build/dd \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES -maximum-test-execution-time-allowance 120 \
             > build/xdrip-test.log 2>&1
           rc=$?
-          grep -E "error:|Test Case .*(failed|Split|DirectWatch)|Executed|\*\* TEST" build/xdrip-test.log | tail -200
+          grep -E "error:|Test Case .*(failed|SplitWatchAlarm)|Executed|\*\* TEST" build/xdrip-test.log | tail -150
+          [ $rc -ne 0 ] && tail -60 build/xdrip-test.log
           exit $rc
 
       - name: Build watch app (xDrip Watch App scheme, watchOS simulator)
+        if: always()
         run: |
           set +e
-          mkdir -p build
-          xcodebuild build \
-            -workspace xdrip.xcworkspace \
-            -scheme "xDrip Watch App" \
-            -destination "generic/platform=watchOS Simulator" \
-            -derivedDataPath build/dd \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+          xcodebuild build -workspace xdrip.xcworkspace -scheme "xDrip Watch App" \
+            -destination "generic/platform=watchOS Simulator" -derivedDataPath build/dd $XCODE_FLAGS \
             > build/watch-build.log 2>&1
           rc=$?
-          grep -E "error:|\*\* BUILD" build/watch-build.log | tail -100
+          grep -E "error:|\*\* BUILD" build/watch-build.log | head -100
+          [ $rc -ne 0 ] && tail -60 build/watch-build.log
           exit $rc
 
       - name: Upload logs
