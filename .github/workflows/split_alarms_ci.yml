@@ -1,6 +1,8 @@
 name: Split watch alarms CI
-# Unsigned build + unit tests for the split-watch-alarms branch.
+# Unsigned build + unit tests for the split-watch-alarms branch, compared with master.
 # Does not sign, archive or upload anything (build_xdrip.yml does that).
+# Some existing tests fail on an unsigned CI simulator on master too (keychain, time zone);
+# the gate is: no test that passes on master may fail here, and every SplitWatchAlarmTests passes.
 
 on:
   workflow_dispatch:
@@ -16,9 +18,13 @@ env:
 
 jobs:
   test:
-    name: Unit tests (xdrip) + watch build
+    name: Unit tests (${{ matrix.target }})
     runs-on: macos-26-intel
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [branch, master]
     steps:
       - name: Select Xcode version
         run: sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
@@ -26,11 +32,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
+          ref: ${{ matrix.target == 'master' && 'master' || github.sha }}
 
       - name: Pick an iPhone simulator
         id: sim
         run: |
-          xcrun simctl list runtimes
           DEST_ID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           devices = json.load(sys.stdin)["devices"]
@@ -63,13 +69,17 @@ jobs:
             -destination "id=${{ steps.sim.outputs.id }}" -derivedDataPath build/dd \
             -parallel-testing-enabled NO -test-timeouts-enabled YES -maximum-test-execution-time-allowance 120 \
             > build/xdrip-test.log 2>&1
-          rc=$?
-          grep -E "error:|Test Case .*(failed|SplitWatchAlarm)|Executed|\*\* TEST" build/xdrip-test.log | tail -150
-          [ $rc -ne 0 ] && tail -60 build/xdrip-test.log
-          exit $rc
+          echo "xcodebuild test exit code: $?"
+          grep -E "^Test Case .* passed" build/xdrip-test.log | sed -E 's/.*\[xdripTests\.([^]]+)\].*/\1/' | sort -u > build/passed.txt
+          grep -E "^Test Case .* failed" build/xdrip-test.log | sed -E 's/.*\[xdripTests\.([^]]+)\].*/\1/' | sort -u > build/failed.txt
+          grep -E "Executed [0-9]+ tests" build/xdrip-test.log | tail -1
+          echo "passed: $(wc -l < build/passed.txt)  failed: $(wc -l < build/failed.txt)"
+          cat build/failed.txt
+          # A crash or hang leaves no summary line: fail on that.
+          grep -qE "Executed [0-9]+ tests" build/xdrip-test.log
 
       - name: Build watch app (xDrip Watch App scheme, watchOS simulator)
-        if: always()
+        if: matrix.target == 'branch'
         run: |
           set +e
           xcodebuild build -workspace xdrip.xcworkspace -scheme "xDrip Watch App" \
@@ -80,10 +90,37 @@ jobs:
           [ $rc -ne 0 ] && tail -60 build/watch-build.log
           exit $rc
 
-      - name: Upload logs
+      - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: split-alarms-ci-logs
+          name: results-${{ matrix.target }}
           path: build/*.log
           if-no-files-found: ignore
+
+      - name: Upload test lists
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lists-${{ matrix.target }}
+          path: build/*.txt
+          if-no-files-found: ignore
+
+  compare:
+    name: No new test failures vs master
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lists-*
+      - name: Compare
+        run: |
+          echo "Failing on master (pre-existing):"; cat lists-master/failed.txt
+          echo; echo "Failing on this branch:"; cat lists-branch/failed.txt
+          new=$(comm -23 lists-branch/failed.txt lists-master/failed.txt)
+          split_failed=$(grep -c "^SplitWatchAlarmTests" lists-branch/failed.txt || true)
+          split_passed=$(grep -c "^SplitWatchAlarmTests" lists-branch/passed.txt || true)
+          echo; echo "SplitWatchAlarmTests passed: $split_passed, failed: $split_failed"
+          if [ -n "$new" ]; then echo; echo "New failures:"; echo "$new"; exit 1; fi
+          [ "$split_failed" = 0 ] && [ "$split_passed" -gt 0 ]
