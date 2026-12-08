@@ -1484,6 +1484,9 @@ import WatchKit
             log("Queued test \(alarm.id) not posted (already posted or older than \(Int(SplitWatchQueuedTestPolicy.maximumAge / 60)) minutes)")
             return
         }
+        log("Queued test \(alarm.id) received, \(Int(Date().timeIntervalSince(alarm.raisedAt))) s after the phone sent it")
+        // Holds the WatchConnectivity background task open until the notification is posted.
+        queuedTestPostsInFlight += 1
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let allowed = settings.authorizationStatus == .authorized && settings.alertSetting != .disabled
             let reason = "notifications for xDrip are not allowed on the Watch (authorizationStatus=\(Self.describe(settings.authorizationStatus)), alerts=\(settings.alertSetting == .enabled ? "on" : "off"))"
@@ -1493,12 +1496,18 @@ import WatchKit
                     self.log("Queued test \(alarm.id) refused: \(reason)")
                     self.refreshAlarmStatus()
                     self.sendToPhone(DirectWatchSplitTestReport(alarmID: alarm.id, shown: false, at: Date(), reason: reason).payload)
+                    self.queuedTestPostsInFlight -= 1
                     return
                 }
-                self.postTest(alarm) { _ in }
+                self.postTest(alarm) { [weak self] _ in self?.queuedTestPostsInFlight -= 1 }
             }
         }
     }
+
+    /// Queued tests received but not yet posted; the WatchConnectivity background task waits for 0.
+    private(set) var queuedTestPostsInFlight = 0
+
+    func logBackgroundTask(_ message: String) { log(message) }
 
     /// Test alarm IDs already posted (live or queued), newest last.
     private var postedTestIDs: [String] {

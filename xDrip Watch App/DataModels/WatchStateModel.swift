@@ -153,6 +153,28 @@ private struct WatchAGPProfilePoint {
         let readingAt: Date?
     }
 
+    /// WKWatchConnectivityRefreshBackgroundTask: watchOS woke the app to deliver queued content.
+    /// Returning completes the task, so wait until the session is activated, has no content pending
+    /// and any queued test has been posted (with a short settle for main-queue delivery), bounded
+    /// so the task always completes.
+    func handleWatchConnectivityBackground() async {
+        let started = Date()
+        var quietSince: Date?
+        while Date().timeIntervalSince(started) < 25 {
+            let busy = session.activationState != .activated || session.hasContentPending
+                || directWatchCollector.queuedTestPostsInFlight > 0
+            if busy {
+                quietSince = nil
+            } else if let quietSince, Date().timeIntervalSince(quietSince) >= 1 {
+                break
+            } else if quietSince == nil {
+                quietSince = Date()
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        directWatchCollector.logBackgroundTask("WatchConnectivity background task done after \(String(format: "%.1f", Date().timeIntervalSince(started))) s, contentPending=\(session.hasContentPending)")
+    }
+
     /// OK on the in-app copy: the same as opening the notification (a test response is ignored).
     func answerForegroundAlarm() {
         guard let alarm = foregroundAlarm else { return }
