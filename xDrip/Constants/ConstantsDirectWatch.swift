@@ -24,8 +24,23 @@ enum ConstantsDirectWatch {
     static let glucoseAlertRepeatInterval: TimeInterval = 15 * 60
     static let urgentLowNotificationsKey = "directWatch.urgentLowNotificationsEnabled"
     static let lowNotificationsKey = "directWatch.lowNotificationsEnabled"
+    static let highNotificationsKey = "directWatch.highNotificationsEnabled"
+    static let urgentHighNotificationsKey = "directWatch.urgentHighNotificationsEnabled"
+    static let lastHighAlertKey = "directWatch.lastHighAlert"
+    static let lastUrgentHighAlertKey = "directWatch.lastUrgentHighAlert"
     // Include legacy identifiers when cancelling alerts across an app update.
-    static let glucoseNotificationIDs = ["directWatch.glucose", "directWatch.urgentLow", "directWatch.low", "g6Watch.glucose"]
+    static let glucoseNotificationIDs = ["directWatch.glucose", "directWatch.urgentLow", "directWatch.low",
+                                         "directWatch.high", "directWatch.urgentHigh", "g6Watch.glucose"]
+
+    // Glucose alarms on the Watch (its own phone-away alerts and phone-sent Split alarms) share
+    // one category, so opening, dismissing or snoozing any of them answers the phone.
+    static let alarmCategoryID = "splitWatchAlarmCategory"
+    static let alarmSnoozeActionID = "splitWatchAlarmSnooze"
+    static let alarmKindUserInfoKey = "splitWatchAlarmKind"
+    static let alarmIDUserInfoKey = "splitWatchAlarmID"
+    static let alarmSnoozesKey = "directWatch.alarmSnoozes"
+    /// A Watch snooze while the phone is away. The phone replaces it with its own snooze period.
+    static let localAlarmSnoozeInterval: TimeInterval = 30 * 60
     static let sensorNotificationIDs = ["directWatch.sensor", "g6Watch.sensor"]
     static var notificationIDs: [String] {
         glucoseNotificationIDs + sensorNotificationIDs + DirectWatchCompatibility.missedReadingNotificationIDs

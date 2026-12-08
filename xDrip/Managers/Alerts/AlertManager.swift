@@ -77,6 +77,13 @@ public class AlertManager: NSObject {
 
     /// snooze parameters
     private var snoozeParameters = [SnoozeParameters]()
+
+    /// Split Watch notifications. Nil until the Watch manager exists; then Traditional mode still
+    /// keeps every alarm on the phone.
+    var splitWatchAlarms: SplitWatchAlarmCoordinator?
+
+    /// Sends the phone's glucose snooze state (the source of truth) to the Watch.
+    var watchAlarmSnoozesChanged: ((DirectWatchAlarmSnoozes) -> Void)?
     
     /// helper array with all alert notification identifiers
     private var alertNotificationIdentifers = [String]()
@@ -150,6 +157,8 @@ public class AlertManager: NSObject {
     public func checkAlerts(maxAgeOfLastBgReadingInSeconds: Double) -> Bool {
         // Keep the repeating alarm available for snoozing from its notification.
         validateRepeatingAlarm()
+        // A suspended app cannot run its escalation timer. Sound overdue Watch alarms now.
+        splitWatchAlarms?.escalateOverdue()
         uNUserNotificationCenter.removeDeliveredNotifications(withIdentifiers: alertNotificationIdentifers.filter { $0 != protectedAlarmNotificationIdentifier })
         
         // Do not return early for Snooze All. Each enabled alert must still evaluate its condition so
@@ -421,9 +430,11 @@ public class AlertManager: NSObject {
         
         // loop through alertKinds to find matching notificationIdentifier
         loop: for alertKind in AlertKind.allCases {
-            if response.notification.request.identifier == alertKind.notificationIdentifier() {
+            if isAlertNotification(response.notification.request.identifier, of: alertKind) {
                 // user clicked an alert notification, time to stop playing if play
                 stopAlarmSound(alertKind: alertKind, content: response.notification.request.content)
+                // Any response on the phone answers a Split Watch alarm of the same kind.
+                splitWatchAlarmAnswered(alertKind)
                 
                 switch response.actionIdentifier {
                 case snoozeActionIdentifier:
@@ -521,7 +532,7 @@ public class AlertManager: NSObject {
         
         /// check if it's for one of the alert notification
         loop: for alertKind in AlertKind.allCases {
-            if alertKind.notificationIdentifier() == notification.request.identifier {
+            if isAlertNotification(notification.request.identifier, of: alertKind) {
                 // it is possible to play the sound, show the content and/or set the badge counter as explained here https://developer.apple.com/documentation/usernotifications/unnotificationpresentationoptions
                 // none of them seems useful here
                 completionHandler([])
@@ -540,6 +551,7 @@ public class AlertManager: NSObject {
         
         // save changes in coredata
         coreDataManager.saveChanges()
+        publishWatchAlarmSnoozes()
 
         // Clearing the saved snooze must also bring the planned missed reading alert forward.
         if alertKind == .missedreading {
@@ -597,6 +609,10 @@ public class AlertManager: NSObject {
             
                                   // save changes in coredata
                                   self.coreDataManager.saveChanges()
+
+                                  // Snoozing on the phone also snoozes the Watch and ends its escalation.
+                                  self.splitWatchAlarmAnswered(alertKind)
+                                  self.publishWatchAlarmSnoozes()
             
                                   // if it's a missed reading alert, then cancel any planned missed reading alerts and reschedule
                                   // if content is not nil, then it means a missed reading alert went off, the user clicked it, app opens, user clicks snooze, snoozing must be set
@@ -620,6 +636,9 @@ public class AlertManager: NSObject {
             
                                   // if sound is currently playing then stop it
                                   self.stopAlarmSound(alertKind: alertKind, cycleID: pickerCycleID)
+
+                                  // The user saw the alarm on the phone: a Split Watch alarm needs no escalation.
+                                  if content != nil { self.splitWatchAlarmAnswered(alertKind) }
             
                                   // if cancelHandler supplied by caller not nil, then execute it
                                   cancelHandler?()
@@ -655,6 +674,8 @@ public class AlertManager: NSObject {
         // Missed reading alerts also need this state when a new reading rebuilds their notification.
         getSnoozeParameters(alertKind: alertKind).snooze(snoozePeriodInMinutes: snoozePeriodInMinutes)
         coreDataManager.saveChanges()
+        splitWatchAlarmAnswered(alertKind)
+        publishWatchAlarmSnoozes()
 
         // if it's a missedreading alert, then reschedule the alert with a delay of snoozePeriodInMinutes, repeating, with same content
         if alertKind == .missedreading {
@@ -697,7 +718,9 @@ public class AlertManager: NSObject {
                 case UserDefaults.Key.snoozeAllAlertsUntilDate:
                     if let until = UserDefaults.standard.snoozeAllAlertsUntilDate, until > Date() {
                         stopAlarmSound()
+                        splitWatchAlarms?.cancelAll()
                     }
+                    publishWatchAlarmSnoozes()
 
                 case UserDefaults.Key.missedReadingAlertChanged:
                     
@@ -791,6 +814,63 @@ public class AlertManager: NSObject {
         } else {
             soundPlayer?.retryInterruptedPlayback()
         }
+    }
+
+    // MARK: - Split Watch notifications
+
+    /// The Watch reports that the user opened, dismissed or snoozed one of its glucose alarms.
+    /// A Watch snooze uses this alarm's configured snooze period, as the phone's Snooze action does.
+    func receiveWatchAlarmAck(_ ack: DirectWatchSplitAlarmAck) {
+        guard let alertKind = AlertKind(splitWatchAlert: ack.alert) else { return }
+        trace("in receiveWatchAlarmAck, Watch %{public}@ alert '%{public}@'", log: log, category: ConstantsLog.categoryAlertManager, type: .info, ack.snoozed ? "snoozed" : "acknowledged", alertKind.descriptionForLogging())
+        splitWatchAlarms?.userResponded(ack.alert, respondedAt: ack.at)
+        guard ack.snoozed else { return }
+        let (currentAlertEntry, _) = alertEntriesAccessor.getCurrentAndNextAlertEntry(forAlertKind: alertKind, forWhen: Date(), alertTypesAccessor: alertTypesAccessor)
+        // An offline Watch queues its snooze. Apply only the part that has not expired yet.
+        let remainingMinutes = Int(currentAlertEntry.alertType.snoozeperiod) - Int(max(0, Date().timeIntervalSince(ack.at)) / 60)
+        guard remainingMinutes > 0 else { return }
+        snooze(alertKind: alertKind, snoozePeriodInMinutes: remainingMinutes, response: nil)
+    }
+
+    /// Glucose snoozes for the Watch's own phone-away alerts, so a snooze on either device holds on both.
+    func watchAlarmSnoozes(now: Date = Date()) -> DirectWatchAlarmSnoozes {
+        var snoozes = DirectWatchAlarmSnoozes()
+        for alertKind in AlertKind.allCases {
+            guard let alert = alertKind.splitWatchAlert,
+                  let remainingSeconds = getSnoozeParameters(alertKind: alertKind).getSnoozeValue().remainingSeconds else { continue }
+            snoozes.until[alert] = now.addingTimeInterval(TimeInterval(remainingSeconds))
+        }
+        snoozes.all = UserDefaults.standard.snoozeAllAlertsUntilDate.flatMap { $0 > now ? $0 : nil }
+        return snoozes
+    }
+
+    /// A response on the phone (open, dismiss, snooze) also answers a Split Watch alarm of that kind.
+    private func splitWatchAlarmAnswered(_ alertKind: AlertKind) {
+        if let alert = alertKind.splitWatchAlert { splitWatchAlarms?.userResponded(alert) }
+    }
+
+    private func publishWatchAlarmSnoozes() {
+        watchAlarmSnoozesChanged?(watchAlarmSnoozes())
+    }
+
+    /// The alarm's own notification, or the escalation backstop of a Split Watch alarm of that kind.
+    private func isAlertNotification(_ identifier: String, of alertKind: AlertKind) -> Bool {
+        identifier == alertKind.notificationIdentifier()
+            || alertKind.splitWatchAlert.map { identifier == SplitWatchAlarmCoordinator.backstopIdentifier(for: $0) } == true
+    }
+
+    /// The pending phone notification that sounds a Split Watch alarm nobody answered, even if iOS
+    /// has suspended the app. It carries the sound in the notification, so it follows the Silent switch.
+    private func splitWatchBackstopContent(from content: UNMutableNotificationContent, soundFileName: String?) -> UNNotificationContent {
+        let backstop = (content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+        // An attachment file can only be added once. Keep it for the phone's own notification.
+        backstop.attachments = []
+        if let soundFileName {
+            backstop.sound = soundFileName.isEmpty ? nil : UNNotificationSound(named: UNNotificationSoundName(soundFileName))
+        } else {
+            backstop.sound = .default
+        }
+        return backstop
     }
 
     // MARK: - private helper functions
@@ -1143,56 +1223,76 @@ public class AlertManager: NSObject {
                 soundToSet = "xdripalert.aif"
             }
             
-            if delayInSecondsToUse == 0 {
-                presentImmediateSound(alertKind: alertKind, alertType: applicableAlertType, entry: currentAlertEntry, soundFileName: soundToSet, content: content)
-            } else if let soundToSet {
-                if !soundToSet.isEmpty {
-                    content.sound = UNNotificationSound(named: UNNotificationSoundName(soundToSet))
-                }
-            } else {
-                content.sound = UNNotificationSound(named: UNNotificationSoundName(""))
-            }
-
-            // create the trigger, only for notifications with delay
-            var trigger: UNTimeIntervalNotificationTrigger?
             if delayInSecondsToUse > 0 {
-                // set repeats to true
-                trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(Double(delayInSecondsToUse)), repeats: true)
-            }
-            
-            // create the notificationrequest
-            let notificationRequest = UNNotificationRequest(identifier: alertKind.notificationIdentifier(), content: content, trigger: trigger)
-            
-            // Add Request to User Notification Center
-            uNUserNotificationCenter.add(notificationRequest) { error in
-                if let error = error {
-                    trace("Unable to Add Notification Request %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: .error, error.localizedDescription)
-                    if !content.attachments.isEmpty {
-                        content.attachments = []
-                        let fallbackNotificationRequest = UNNotificationRequest(identifier: alertKind.notificationIdentifier(), content: content, trigger: notificationRequest.trigger)
-                        self.uNUserNotificationCenter.add(fallbackNotificationRequest) { fallbackError in
-                            if let fallbackError = fallbackError {
-                                trace("Unable to Add Notification Request without attachment %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: .error, fallbackError.localizedDescription)
-                            } else {
-                                trace("in checkAlert, added notification request without attachment for alert '%{public}@'", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
-                            }
-                        }
+                if let soundToSet {
+                    if !soundToSet.isEmpty {
+                        content.sound = UNNotificationSound(named: UNNotificationSoundName(soundToSet))
                     }
                 } else {
-                    trace("in checkAlert, added notification request for alert '%{public}@'", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
+                    content.sound = UNNotificationSound(named: UNNotificationSoundName(""))
                 }
             }
-            
+
+            // Sound, notification and vibration on the phone. Split Watch notifications may run this
+            // later, as the escalation of an alarm nobody answered on the Watch.
+            let soundOnPhone: () -> Void = { [weak self] in
+                guard let self else { return }
+                if delayInSecondsToUse == 0 {
+                    self.presentImmediateSound(alertKind: alertKind, alertType: applicableAlertType, entry: currentAlertEntry, soundFileName: soundToSet, content: content)
+                }
+
+                // create the trigger, only for notifications with delay
+                var trigger: UNTimeIntervalNotificationTrigger?
+                if delayInSecondsToUse > 0 {
+                    // set repeats to true
+                    trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(Double(delayInSecondsToUse)), repeats: true)
+                }
+
+                // create the notificationrequest
+                let notificationRequest = UNNotificationRequest(identifier: alertKind.notificationIdentifier(), content: content, trigger: trigger)
+
+                // Add Request to User Notification Center
+                self.uNUserNotificationCenter.add(notificationRequest) { error in
+                    if let error = error {
+                        trace("Unable to Add Notification Request %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: .error, error.localizedDescription)
+                        if !content.attachments.isEmpty {
+                            content.attachments = []
+                            let fallbackNotificationRequest = UNNotificationRequest(identifier: alertKind.notificationIdentifier(), content: content, trigger: notificationRequest.trigger)
+                            self.uNUserNotificationCenter.add(fallbackNotificationRequest) { fallbackError in
+                                if let fallbackError = fallbackError {
+                                    trace("Unable to Add Notification Request without attachment %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: .error, fallbackError.localizedDescription)
+                                } else {
+                                    trace("in checkAlert, added notification request without attachment for alert '%{public}@'", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
+                                }
+                            }
+                        }
+                    } else {
+                        trace("in checkAlert, added notification request for alert '%{public}@'", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
+                    }
+                }
+
+                // if vibrate required , and if delay is nil, then vibrate
+                if delayInSecondsToUse == 0, currentAlertEntry.alertType.vibrate {
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                }
+            }
+
+            // Split Watch notifications: a connected Watch sounds immediate glucose alarms and the
+            // phone escalates if nobody answers. Every other case sounds on the phone right now.
+            if delayInSecondsToUse == 0, let splitWatchAlert = alertKind.splitWatchAlert, let splitWatchAlarms,
+               splitWatchAlarms.offerToWatch(alert: splitWatchAlert, title: content.title, body: content.body,
+                                             backstopContent: splitWatchBackstopContent(from: content, soundFileName: soundToSet),
+                                             firePhone: soundOnPhone) {
+                trace("in checkAlert, alert '%{public}@' sent to the Watch (Split Watch notifications)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
+            } else {
+                soundOnPhone()
+            }
+
             // snooze default period, to avoid that alert goes off every minute for Libre 2, except if it's a delayed alert (for delayed alerts it looks a bit risky to me)
             if delayInSecondsToUse == 0, alertKind != .notlooping {
                 trace("in checkAlert, snoozing alert '%{public}@' for %{public}@ minutes", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging(), ConstantsAlerts.defaultDelayBetweenAlertsOfSameKindInMinutes.description)
                 
                 getSnoozeParameters(alertKind: alertKind).snooze(snoozePeriodInMinutes: ConstantsAlerts.defaultDelayBetweenAlertsOfSameKindInMinutes)
-            }
-            
-            // if vibrate required , and if delay is nil, then vibrate
-            if delayInSecondsToUse == 0, currentAlertEntry.alertType.vibrate {
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
             }
             
             // log the result

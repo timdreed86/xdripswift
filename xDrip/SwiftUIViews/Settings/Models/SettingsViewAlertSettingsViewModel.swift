@@ -21,6 +21,12 @@ fileprivate enum Setting:Int, CaseIterable {
 
     /// Selects the oversized picker for snoozing an active alarm.
     case preferLargeSnoozeScreen = 5
+
+    /// Traditional (iPhone sounds every alarm) or Split (connected Watch sounds glucose alarms).
+    case watchNotifications = 6
+
+    /// Split only: minutes without a Watch response before the iPhone sounds the alarm.
+    case splitWatchEscalation = 7
     
 }
 
@@ -28,6 +34,7 @@ enum AlertSettingsRowGroup {
     case alertTypes
     case alerts
     case sensorHealth
+    case watchNotifications
     case volumeTests
 }
 
@@ -46,7 +53,7 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
         switch rowGroup {
         case .alertTypes, .alerts:
             return nil
-        case .sensorHealth:
+        case .sensorHealth, .watchNotifications:
             return nil
         case .volumeTests:
             return Texts_SettingsView.volumeTestsSectionTitle
@@ -61,6 +68,8 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
             return Texts_SettingsView.alertsSectionFooter
         case .sensorHealth:
             return Texts_SettingsView.sensorHealthNotificationsFooter
+        case .watchNotifications:
+            return Texts_SettingsView.watchNotificationsFooter
         case .volumeTests:
             return nil
         }
@@ -90,6 +99,16 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
                     sectionID: sectionID
                 )
             ]
+        case .watchNotifications:
+            return [
+                nativeSettingsRow(id: "alerts.watchNotifications", index: Setting.watchNotifications.rawValue, sectionID: sectionID),
+                nativeSettingsRow(
+                    id: "alerts.splitWatchEscalation",
+                    index: Setting.splitWatchEscalation.rawValue,
+                    sectionID: sectionID,
+                    isVisible: UserDefaults.standard.watchAlarmMode == .split
+                )
+            ]
         case .volumeTests:
             return [
                 volumeTestRow(id: "alerts.volumeTestiOSSound", index: Setting.volumeTestiOSSound.rawValue, sectionID: sectionID, symbolName: "bell"),
@@ -114,7 +133,8 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
     }
     
     func completeSettingsViewRefreshNeeded(index: Int) -> Bool {
-        return false
+        // The escalation row is shown only in Split mode.
+        return Setting(rawValue: index) == .watchNotifications
     }
         
     func isEnabled(index: Int) -> Bool {
@@ -150,6 +170,24 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
             return .nothing
         case .preferLargeSnoozeScreen:
             return .nothing
+
+        case .watchNotifications:
+            let modes = WatchAlarmMode.allCases
+            return .selectFromList(title: Texts_SettingsView.watchNotifications, data: modes.map(\.settingsTitle),
+                                   selectedRow: modes.firstIndex(of: UserDefaults.standard.watchAlarmMode),
+                                   actionTitle: nil, cancelTitle: nil, actionHandler: { index in
+                                       guard modes.indices.contains(index) else { return }
+                                       UserDefaults.standard.watchAlarmMode = modes[index]
+                                   }, cancelHandler: nil, didSelectRowHandler: nil)
+
+        case .splitWatchEscalation:
+            let options = SplitWatchAlarmPolicy.escalationDelayOptionsInMinutes
+            return .selectFromList(title: Texts_SettingsView.splitWatchEscalation, data: options.map(Self.minutesText),
+                                   selectedRow: options.firstIndex(of: UserDefaults.standard.splitWatchAlarmEscalationMinutes),
+                                   actionTitle: nil, cancelTitle: nil, actionHandler: { index in
+                                       guard options.indices.contains(index) else { return }
+                                       UserDefaults.standard.splitWatchAlarmEscalationMinutes = options[index]
+                                   }, cancelHandler: nil, didSelectRowHandler: nil)
             
         case .volumeTestSoundPlayer:
             
@@ -218,6 +256,10 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
             return Texts_SettingsView.sensorHealthNotifications
         case .preferLargeSnoozeScreen:
             return Texts_SettingsView.preferLargeSnoozeScreen
+        case .watchNotifications:
+            return Texts_SettingsView.watchNotifications
+        case .splitWatchEscalation:
+            return Texts_SettingsView.splitWatchEscalation
             
         case .volumeTestSoundPlayer:
             return Texts_SettingsView.volumeTestSoundPlayer
@@ -240,6 +282,9 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
 
         case .sensorHealthNotifications, .preferLargeSnoozeScreen:
             return .none
+
+        case .watchNotifications, .splitWatchEscalation:
+            return .disclosure
             
         case .volumeTestSoundPlayer, .volumeTestiOSSound:
             
@@ -250,7 +295,27 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
     }
     
     func detailedText(index: Int) -> String? {
-        return nil
+        switch Setting(rawValue: index) {
+        case .watchNotifications:
+            return UserDefaults.standard.watchAlarmMode.settingsTitle
+        case .splitWatchEscalation:
+            return Self.minutesText(UserDefaults.standard.splitWatchAlarmEscalationMinutes)
+        default:
+            return nil
+        }
+    }
+
+    private static func minutesText(_ minutes: Int) -> String {
+        "\(minutes) \(Texts_Common.minutes)"
     }
     
+}
+
+private extension WatchAlarmMode {
+    var settingsTitle: String {
+        switch self {
+        case .traditional: return Texts_SettingsView.watchNotificationsTraditional
+        case .split: return Texts_SettingsView.watchNotificationsSplit
+        }
+    }
 }

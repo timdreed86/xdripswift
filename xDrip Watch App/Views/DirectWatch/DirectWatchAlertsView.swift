@@ -25,6 +25,14 @@ struct DirectWatchAlertsView: View {
                                          set: { collector.setLowNotificationsEnabled($0) })) {
                         alertLabel(TextsDirectWatch.low, schedule: collector.configuration?.lowSchedule, at: timeline.date)
                     }
+                    Toggle(isOn: Binding(get: { collector.highNotificationsEnabled },
+                                         set: { collector.setHighNotificationsEnabled($0) })) {
+                        alertLabel(TextsDirectWatch.high, schedule: collector.configuration?.highSchedule, above: true, at: timeline.date)
+                    }
+                    Toggle(isOn: Binding(get: { collector.urgentHighNotificationsEnabled },
+                                         set: { collector.setUrgentHighNotificationsEnabled($0) })) {
+                        alertLabel(TextsDirectWatch.urgentHigh, schedule: collector.configuration?.urgentHighSchedule, above: true, at: timeline.date)
+                    }
                     Toggle(TextsDirectWatch.missedReadings, isOn: Binding(
                         get: { collector.missedReadingNotificationsEnabled },
                         set: { collector.setMissedReadingNotificationsEnabled($0) }
@@ -41,19 +49,20 @@ struct DirectWatchAlertsView: View {
         .navigationTitle(TextsDirectWatch.alerts)
     }
 
-    private func alertLabel(_ title: String, schedule: [DirectWatchAlertEntry]?, at date: Date) -> some View {
+    private func alertLabel(_ title: String, schedule: [DirectWatchAlertEntry]?, above: Bool = false, at date: Date) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
-            Text(threshold(schedule, at: date))
+            Text(threshold(schedule, above: above, at: date))
                 .font(.footnote)
                 .foregroundStyle(.colorSecondary)
         }
     }
 
-    private func threshold(_ schedule: [DirectWatchAlertEntry]?, at date: Date) -> String {
+    private func threshold(_ schedule: [DirectWatchAlertEntry]?, above: Bool, at date: Date) -> String {
         guard let entry = DirectWatchAlertEntry.current(in: schedule, at: date) else { return TextsDirectWatch.scheduleUnavailable }
+        let sign = above ? ">" : "<"
         return collector.configuration?.isMgDl == false
-            ? String(format: "< %.1f mmol/L", entry.threshold / 18)
-            : String(format: "< %.0f mg/dL", entry.threshold)
+            ? String(format: "%@ %.1f mmol/L", sign, entry.threshold / 18)
+            : String(format: "%@ %.0f mg/dL", sign, entry.threshold)
     }
 }

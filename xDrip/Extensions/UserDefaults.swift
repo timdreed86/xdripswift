@@ -274,6 +274,10 @@ extension UserDefaults {
         case snoozeAllAlertsUntilDate = "snoozeAllAlertsUntilDate"
         /// whether alert-triggered snooze sheets should use the oversized presentation
         case preferLargeSnoozeScreen = "preferLargeSnoozeScreen"
+        /// Traditional (phone sounds every alarm) or Split (glucose alarms go to the Watch while both are connected)
+        case watchAlarmMode = "watchAlarmMode"
+        /// Split mode: minutes without a Watch acknowledgement before the phone sounds the alarm itself
+        case splitWatchAlarmEscalationMinutes = "splitWatchAlarmEscalationMinutes"
 
         // Housekeeper settings
 
@@ -1914,6 +1918,28 @@ extension UserDefaults {
         }
         set {
             set(newValue, forKey: Key.snoozeAllAlertsUntilDate.rawValue)
+        }
+    }
+
+    /// Missing or unknown values mean Traditional, today's behavior.
+    var watchAlarmMode: WatchAlarmMode {
+        get {
+            WatchAlarmMode(rawValue: integer(forKey: Key.watchAlarmMode.rawValue)) ?? .traditional
+        }
+        set {
+            set(newValue.rawValue, forKey: Key.watchAlarmMode.rawValue)
+        }
+    }
+
+    /// Always one of the offered options. Missing or invalid values use the default, so escalation can never be off.
+    var splitWatchAlarmEscalationMinutes: Int {
+        get {
+            let minutes = integer(forKey: Key.splitWatchAlarmEscalationMinutes.rawValue)
+            return SplitWatchAlarmPolicy.escalationDelayOptionsInMinutes.contains(minutes)
+                ? minutes : SplitWatchAlarmPolicy.defaultEscalationDelayInMinutes
+        }
+        set {
+            set(newValue, forKey: Key.splitWatchAlarmEscalationMinutes.rawValue)
         }
     }
 
