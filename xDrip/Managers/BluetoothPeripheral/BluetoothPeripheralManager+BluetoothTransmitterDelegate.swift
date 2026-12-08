@@ -159,6 +159,8 @@ extension BluetoothPeripheralManager: BluetoothTransmitterDelegate {
     
     func didConnectTo(bluetoothTransmitter: BluetoothTransmitter) {
         if let libre3 = bluetoothTransmitter as? CGMLibre3Transmitter, !libre3.isAuthenticated { return }
+
+        peripheralDidConnect?()
         
         // before exiting save the changes
         defer {

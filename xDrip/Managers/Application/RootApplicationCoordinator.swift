@@ -979,6 +979,7 @@ import AppIntents
         bluetoothPeripheralManager = BluetoothPeripheralManager(coreDataManager: coreDataManager, cgmTransmitterDelegate: self, messageHandler: { title, message in
             self.presentAlert(title: title, message: message)
         }, heartBeatFunction: {
+            self.soundOverdueMissedReadingIfNeeded()
             self.loopFollowManager?.getReading()
             self.nightscoutFollowManager?.download()
             self.libreLinkUpFollowManager?.download()
@@ -990,6 +991,9 @@ import AppIntents
         }, cgmTransmitterInfoChanged: cgmTransmitterInfoChanged, connectionPresentationChanged: { [weak self] in
             self?.publishRootHomeState()
         })
+        bluetoothPeripheralManager?.peripheralDidConnect = { [weak self] in
+            self?.soundOverdueMissedReadingIfNeeded()
+        }
         
         // to initialize UserDefaults.standard.transmitterTypeAsString
         cgmTransmitterInfoChanged()
@@ -1034,6 +1038,15 @@ import AppIntents
             alertManager?.receiveWatchAlarmAck(ack)
         }
         
+    }
+
+    /// Missed Reading with Override Mute: the app plays an overdue alarm itself whenever it is woken
+    /// (transmitter connect, status packet, heartbeat), because its scheduled notification follows
+    /// the Silent switch. AlertManager limits this to once per missed-reading cycle.
+    private func soundOverdueMissedReadingIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            self?.alertManager?.soundOverdueMissedReadingIfNeeded()
+        }
     }
 
     private func checkNotLoopingAlertWithLatestDeviceStatus() {
@@ -3210,6 +3223,7 @@ extension RootApplicationCoordinator: @preconcurrency CGMTransmitterDelegate {
     }
 
     func cgmTransmitterInfoReceived(glucoseData: inout [GlucoseData], transmitterBatteryInfo: TransmitterBatteryInfo?, sensorAge: TimeInterval?) {
+        soundOverdueMissedReadingIfNeeded()
         // use the packet timestamp, as delayed readings must not move the warm-up end time
         let sensorStartDate = sensorAge.flatMap { age in
             age.isFinite && age >= 0 ? (glucoseData.map { $0.timeStamp }.max() ?? Date()).addingTimeInterval(-age) : nil
@@ -3317,6 +3331,7 @@ extension RootApplicationCoordinator: @preconcurrency CGMTransmitterDelegate {
     }
 
     func sensorHealthEventOccurred(_ event: CGMSensorHealthEvent) {
+        soundOverdueMissedReadingIfNeeded()
         guard UserDefaults.standard.isMaster else { return }
 
         sensorHealthIssueManager.report(

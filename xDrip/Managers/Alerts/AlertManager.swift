@@ -72,6 +72,9 @@ public class AlertManager: NSObject {
 
     /// Sound started by an Alarm Type test (Settings). Never an alarm: any real alarm replaces it.
     private var testAlarmCycleID: String?
+
+    /// When the app last played an overdue Missed Reading alarm itself (Override Mute).
+    private var overdueMissedReadingSoundedAt: Date?
     private var alarmConfigurationObserver: NSObjectProtocol?
 
     var protectedAlarmNotificationIdentifier: String? {
@@ -196,6 +199,8 @@ public class AlertManager: NSObject {
                 // Only clear pending alerts when we can rebuild them from a fresh reading.
                 // Otherwise a stale reading would cancel the planned missed reading alert, including its snooze.
                 removePendingAlertsPreservingPlayback()
+                // A new reading ends a missed reading: stop its in-app sound, if still playing.
+                stopAlarmSound(alertKind: .missedreading)
 
                 // reading is maxAgeOfLastBgReadingInSeconds seconds old, let's check the alerts
                 // need to call checkAlert
@@ -886,6 +891,52 @@ public class AlertManager: NSObject {
             backstop.sound = .default
         }
         return backstop
+    }
+
+    // MARK: - Overdue Missed Reading with Override Mute
+
+    /// The Missed Reading alarm is a scheduled notification with the sound inside it, so the Silent
+    /// switch silences it. The app is still woken while readings are missing (a transmitter that
+    /// connects without glucose, a heartbeat). Each wake asks whether the app should sound it.
+    /// True when the alarm is overdue (now >= last reading + delay), not snoozed, and the app has not
+    /// already sounded it in this cycle: at most once per delay period, and again only after that.
+    static func overdueMissedReadingShouldSound(now: Date, lastReadingAt: Date, delayInMinutes: Int,
+                                                lastSoundedAt: Date?, snoozed: Bool) -> Bool {
+        guard delayInMinutes > 0, !snoozed else { return false }
+        let period = TimeInterval(delayInMinutes * 60)
+        guard now >= lastReadingAt.addingTimeInterval(period) else { return false }
+        // A sound for an earlier gap (before the latest reading) does not count.
+        guard let lastSoundedAt, lastSoundedAt >= lastReadingAt, lastSoundedAt <= now else { return true }
+        return now >= lastSoundedAt.addingTimeInterval(period)
+    }
+
+    /// Plays an overdue Missed Reading alarm through the app's sound player when its Alarm Type has
+    /// Override Mute on, the same way an immediate alarm sounds (presentImmediateSound: Missed
+    /// Reading never repeats; vibrates once if Vibrate is on). The scheduled notification stays as
+    /// the backstop. Tapping or snoozing that notification, opening the app or a new reading stops it.
+    /// - returns: true if the sound was started
+    @discardableResult
+    func soundOverdueMissedReadingIfNeeded(now: Date = Date()) -> Bool {
+        let alertMayFire = UserDefaults.standard.isMaster || UserDefaults.standard.followerBackgroundKeepAliveType != .disabled
+        guard alertMayFire else { return false }
+        if let snoozeAll = UserDefaults.standard.snoozeAllAlertsUntilDate, snoozeAll > now { return false }
+        guard let lastBgReading = bgReadingsAccessor.getLatestBgReadings(limit: 1, howOld: nil, forSensor: nil, ignoreRawData: true, ignoreCalculatedValue: false).first else { return false }
+        let (entry, _) = alertEntriesAccessor.getCurrentAndNextAlertEntry(forAlertKind: .missedreading, forWhen: now, alertTypesAccessor: alertTypesAccessor)
+        let alertType = entry.alertType
+        guard !entry.isDisabled, alertType.enabled, alertType.overridemute else { return false }
+        guard Self.overdueMissedReadingShouldSound(now: now, lastReadingAt: lastBgReading.timeStamp, delayInMinutes: Int(entry.value),
+                                                   lastSoundedAt: overdueMissedReadingSoundedAt,
+                                                   snoozed: getSnoozeParameters(alertKind: .missedreading).getSnoozeValue().isSnoozed) else { return false }
+        // As in checkAlertAndFire: the app cannot play the default iOS sound, so it plays the xDrip sound.
+        let soundFileName = resolvedSoundFileName(for: alertType) ?? "xdripalert.aif"
+        guard soundFileName != "" else { return false }
+        overdueMissedReadingSoundedAt = now
+        trace("in soundOverdueMissedReadingIfNeeded, missed reading overdue by %{public}@ minutes, playing alarm sound (Override Mute)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, troubleshooting: .standard(.alert(kindRawValue: AlertKind.missedreading.rawValue, activity: .raised)), Int(now.timeIntervalSince(lastBgReading.timeStamp) / 60 - Double(entry.value)).description)
+        presentImmediateSound(alertKind: .missedreading, alertType: alertType, entry: entry, soundFileName: soundFileName, content: UNMutableNotificationContent())
+        if alertType.vibrate {
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
+        return true
     }
 
     // MARK: - Alarm Type tests (Settings > Alarm Types)

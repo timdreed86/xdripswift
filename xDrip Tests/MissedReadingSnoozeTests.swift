@@ -199,6 +199,44 @@ final class MissedReadingSnoozeTests: XCTestCase {
     private func clearNotifications() {
         self.center!.removePendingNotificationRequests(withIdentifiers: [AlertKind.missedreading.notificationIdentifier()])
     }
+
+    // MARK: - Overdue Missed Reading with Override Mute
+
+    func testOverdueMissedReadingSoundsOncePerCycle() {
+        let last = Date(timeIntervalSince1970: 1_000_000)
+        func decide(_ minutesAfterReading: Double, soundedAt: Double? = nil, snoozed: Bool = false, delay: Int = 30) -> Bool {
+            AlertManager.overdueMissedReadingShouldSound(now: last.addingTimeInterval(minutesAfterReading * 60), lastReadingAt: last,
+                                                         delayInMinutes: delay, lastSoundedAt: soundedAt.map { last.addingTimeInterval($0 * 60) },
+                                                         snoozed: snoozed)
+        }
+        XCTAssertFalse(decide(29.9), "not overdue yet")
+        XCTAssertTrue(decide(30), "overdue exactly at the configured delay")
+        XCTAssertTrue(decide(47))
+        XCTAssertFalse(decide(47, snoozed: true), "a snooze silences it")
+        XCTAssertFalse(decide(47, delay: 0))
+        XCTAssertFalse(decide(35, soundedAt: 31), "once per cycle, not on every connection")
+        XCTAssertFalse(decide(60.9, soundedAt: 31))
+        XCTAssertTrue(decide(61, soundedAt: 31), "again one delay period later, like the repeating notification")
+        XCTAssertTrue(decide(31, soundedAt: -10), "a sound for an earlier gap does not count")
+        XCTAssertTrue(decide(31, soundedAt: 90), "a clock change cannot block it forever")
+    }
+
+    @MainActor func testOverdueMissedReadingSoundsOnlyWithOverrideMuteAndNotWhenSnoozed() throws {
+        let (core, manager, _) = makeManager(readingAge: 35 * 60)
+        let entry = try XCTUnwrap(AlertEntriesAccessor(coreDataManager: core)
+            .getAllEntries(forAlertKind: nil, alertTypesAccessor: AlertTypesAccessor(coreDataManager: core))
+            .first { $0.alertkind == AlertKind.missedreading.rawValue })
+        entry.alertType.soundname = "xDrip"
+        entry.alertType.overridemute = false
+        XCTAssertFalse(manager.soundOverdueMissedReadingIfNeeded(), "without Override Mute the notification sound is used")
+        entry.alertType.overridemute = true
+        XCTAssertTrue(manager.soundOverdueMissedReadingIfNeeded())
+        XCTAssertFalse(manager.soundOverdueMissedReadingIfNeeded(), "the next connection in the same cycle stays quiet")
+        XCTAssertTrue(manager.soundOverdueMissedReadingIfNeeded(now: Date().addingTimeInterval(31 * 60)))
+        manager.getSnoozeParameters(alertKind: .missedreading).snooze(snoozePeriodInMinutes: 120)
+        XCTAssertFalse(manager.soundOverdueMissedReadingIfNeeded(now: Date().addingTimeInterval(62 * 60)))
+        withExtendedLifetime(core) {}
+    }
 }
 
 /// Records notification changes without requiring simulator notification permission.

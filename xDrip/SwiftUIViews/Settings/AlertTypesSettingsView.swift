@@ -477,7 +477,14 @@ final class AlertTypeEditorViewModel: ObservableObject {
     /// The draft values, so a test sounds exactly as this alarm type would after Save.
     var testSettings: AlertManager.TestAlarmSettings {
         AlertManager.TestAlarmSettings(name: name, soundName: soundName, overrideMute: overrideMute,
-                                       repeatSound: repeatSound, vibrate: vibrate)
+                                       repeatSound: repeatSound && !usedOnlyByNonRepeatingAlarms, vibrate: vibrate)
+    }
+
+    /// Missed Reading (and the one-off sensor alarms) never repeat in the app, whatever Repeat Sound
+    /// says. A type used only by those alarms is tested the same way.
+    private var usedOnlyByNonRepeatingAlarms: Bool {
+        let kinds = (alertType?.alertEntries as? Set<AlertEntry> ?? []).compactMap { AlertKind(rawValue: Int($0.alertkind)) }
+        return !kinds.isEmpty && kinds.allSatisfy { $0 == .missedreading || $0 == .sensorTransmitterFailure || $0.isSensorExpiryReminder }
     }
 
     /// A real local notification on this phone after testDelay, sounding as a real immediate alarm.

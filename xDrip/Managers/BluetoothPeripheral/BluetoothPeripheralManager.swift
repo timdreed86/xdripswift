@@ -100,6 +100,9 @@ class BluetoothPeripheralManager: NSObject {
     
     /// function to call if BluetoothPeripheralManager receives heartbeat from a bluetooth peripheral
     public let heartBeatFunction: (() -> ())?
+
+    /// Called whenever a known Bluetooth peripheral connects, including a transmitter that sends no glucose.
+    public var peripheralDidConnect: (() -> Void)?
     
     // MARK: - initializer
     
