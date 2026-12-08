@@ -18,6 +18,8 @@ import WidgetKit
 final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     /// Returns only identities confirmed in the phone's persistent glucose store.
     var importDirectWatchReadings: (([DirectWatchReading]) -> [String])?
+    /// The user opened, dismissed or snoozed a glucose alarm on the Watch.
+    var splitWatchAlarmAckReceived: ((DirectWatchSplitAlarmAck) -> Void)?
     private var directWatchObservers: [NSObjectProtocol] = []
     private var lastWatchUploadStatus: [DirectWatchUploadService: DirectWatchUploadServiceStatus] = [:]
     private static let directWatchUploadSettingsKeys: [UserDefaults.Key] = [
@@ -240,6 +242,8 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             }
             current.urgentLowSchedule = schedule(.verylow)
             current.lowSchedule = schedule(.low)
+            current.highSchedule = schedule(.high)
+            current.urgentHighSchedule = schedule(.veryhigh)
             if unavailableReason == nil && current != configuration {
                 DirectWatchSettings.save(current)
                 return
@@ -323,6 +327,10 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
                 DirectWatchSettings.receiveCollectionControl(control)
             }
             if let event = DirectWatchConnectionEvent.decode(payload) { DirectWatchSettings.recordConnection(event) }
+            if let ack = DirectWatchSplitAlarmAck.decode(payload) {
+                trace("Split Watch alarm response received: %{public}@, snoozed=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, ack.alert.rawValue, ack.snoozed.description)
+                self.splitWatchAlarmAckReceived?(ack)
+            }
             if let status = payload["directWatchStatus"] as? String {
                 UserDefaults.standard.set(String(status.prefix(500)), forKey: DirectWatchSettings.lastStatusKey)
                 UserDefaults.standard.set(Date(), forKey: DirectWatchSettings.lastStatusDateKey)
@@ -686,6 +694,43 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - Public functions
+
+    /// Phone-side view of the Watch link for Split Watch notifications: reachable now, the last live
+    /// exchange, and the newest Watch-collected reading the phone has accepted.
+    var splitWatchLink: SplitWatchAlarmCoordinator.WatchLink {
+        let ready = session.activationState == .activated && session.isPaired && session.isWatchAppInstalled
+        guard ready, DirectWatchSettings.configuration != nil else { return .disconnected }
+        return SplitWatchAlarmCoordinator.WatchLink(
+            reachableNow: session.isReachable,
+            lastContact: UserDefaults.standard.object(forKey: DirectWatchSettings.lastContactDateKey) as? Date,
+            lastReading: UserDefaults.standard.object(forKey: DirectWatchSettings.lastCollectedDateKey) as? Date)
+    }
+
+    /// Live only: a queued transfer could arrive long after the alarm. The completion is true only
+    /// when the Watch replies that it posted this alarm's notification.
+    func sendSplitWatchAlarm(_ alarm: DirectWatchSplitAlarm, completion: @escaping (Bool) -> Void) {
+        guard session.activationState == .activated, session.isReachable else {
+            completion(false)
+            return
+        }
+        session.sendMessage(alarm.payload, replyHandler: { reply in
+            completion(reply[DirectWatchSplitAlarm.deliveredKey] as? String == alarm.id)
+        }, errorHandler: { [weak self] error in
+            if let self {
+                trace("Split Watch alarm not delivered: %{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .error, error.localizedDescription)
+            }
+            completion(false)
+        })
+    }
+
+    /// Live when possible, and always queued so an offline Watch still receives the latest state.
+    func sendWatchAlarmSnoozes(_ snoozes: DirectWatchAlarmSnoozes) {
+        guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else { return }
+        if session.isReachable {
+            session.sendMessage(snoozes.payload, replyHandler: nil, errorHandler: nil)
+        }
+        session.transferUserInfo(snoozes.payload)
+    }
 
     func updateTherapyMetrics(_ snapshot: TherapyMetricsSnapshot) {
         processWatchUpdate(updateTypes: [.status], forceComplicationUpdate: false, therapyMetrics: snapshot)

@@ -10,6 +10,7 @@ import Combine
 import Foundation
 import os
 import SwiftUI
+import UserNotifications
 import WatchConnectivity
 import WidgetKit
 
@@ -158,6 +159,7 @@ private struct WatchAGPProfilePoint {
         watchCollectionViewAvailable = directWatchCollector.configuration != nil
         session.delegate = self
         session.activate()
+        registerAlarmNotificationCategory()
         directWatchSubscription = directWatchCollector.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 self?.applyDirectWatchReadings()
@@ -775,6 +777,9 @@ private struct WatchAGPProfilePoint {
         let dictionary = DirectWatchCompatibility.normalized(dictionary)
         processDirectWatchConfiguration(dictionary)
         directWatchCollector.acknowledge(dictionary)
+        if let snoozes = DirectWatchAlarmSnoozes.decode(dictionary) {
+            directWatchCollector.receiveAlarmSnoozes(snoozes)
+        }
         if dictionary["directWatchRequestLogs"] as? Bool == true {
             let requestID = dictionary["directWatchLogRequestID"] as? String
             if !directWatchCollector.sendLogs(requestID: requestID), let requestID,
@@ -1027,6 +1032,15 @@ extension WatchStateModel: WCSessionDelegate {
     nonisolated func session(_: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
         let message = DirectWatchCompatibility.normalized(message)
         DispatchQueue.main.async {
+            if let alarm = DirectWatchSplitAlarm.decode(message) {
+                // A live phone message: the phone owns alarms now, and expects this reply to stay quiet.
+                self.lastLivePhoneContactAt = .now
+                self.phoneLinkCheckStartedAt = nil
+                self.directWatchCollector.postSplitAlarm(alarm) { posted in
+                    replyHandler(posted ? [DirectWatchSplitAlarm.deliveredKey: alarm.id] : [:])
+                }
+                return
+            }
             if message["directWatchRequestLogs"] as? Bool == true,
                let requestID = message[DirectWatchLogReply.requestIDKey] as? String,
                let offset = message[DirectWatchLogReply.offsetKey] as? Int {
@@ -1068,4 +1082,43 @@ extension WatchStateModel: WCSessionDelegate {
         session.activate()
     }
     #endif
+}
+
+// MARK: - Glucose alarm responses
+
+extension WatchStateModel: UNUserNotificationCenterDelegate {
+    /// Watch glucose alarms carry a Snooze action. Dismissal is reported too, so any response
+    /// stops the phone's escalation.
+    func registerAlarmNotificationCategory() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.getNotificationCategories { categories in
+            let snooze = UNNotificationAction(identifier: ConstantsDirectWatch.alarmSnoozeActionID, title: TextsDirectWatch.snooze, options: [])
+            let category = UNNotificationCategory(identifier: ConstantsDirectWatch.alarmCategoryID, actions: [snooze],
+                                                  intentIdentifiers: [], options: [.customDismissAction])
+            center.setNotificationCategories(categories.filter { $0.identifier != category.identifier }.union([category]))
+        }
+    }
+
+    /// Show alarms while the app is open too; otherwise watchOS would suppress them.
+    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent _: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let content = response.notification.request.content
+        guard content.categoryIdentifier == ConstantsDirectWatch.alarmCategoryID else {
+            completionHandler()
+            return
+        }
+        let kind = content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String
+        let alarmID = content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String
+        let snoozed = response.actionIdentifier == ConstantsDirectWatch.alarmSnoozeActionID
+        DispatchQueue.main.async {
+            self.directWatchCollector.respondToAlarm(kind: kind, alarmID: alarmID, snoozed: snoozed)
+            completionHandler()
+        }
+    }
 }

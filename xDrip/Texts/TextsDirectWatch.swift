@@ -68,8 +68,11 @@ enum TextsDirectWatch {
     static var alerts: String { text("directWatchAlerts", "Alerts") }
     static var urgentLow: String { text("directWatchUrgentLow", "Urgent Low") }
     static var low: String { text("directWatchLow", "Low") }
+    static var high: String { text("directWatchHigh", "High") }
+    static var urgentHigh: String { text("directWatchUrgentHigh", "Urgent High") }
+    static var snooze: String { text("directWatchSnooze", "Snooze") }
     static var alertExplanation: String {
-        text("directWatchAlertExplanation", "Thresholds follow iPhone alarm schedules. Watch alerts require collection to be running and no iPhone communication for over 60 seconds.")
+        text("directWatchAlertExplanation", "Thresholds follow iPhone alarm schedules. Watch alerts require collection to be running and no iPhone communication for over 60 seconds. With Watch Notifications set to Split on the iPhone, connected alarms also come to the Watch.")
     }
     static var scheduleUnavailable: String { text("directWatchScheduleUnavailable", "Sync alarm settings from iPhone") }
     static var missedReadings: String { text("directWatchMissedReadings", "Missed Readings") }
@@ -189,5 +192,7 @@ enum TextsDirectWatch {
     static var checkConnection: String { String(format: text("directWatchCheckConnection", "Open %@ on your Watch to check the connection."), title) }
     static var lowGlucose: String { String(format: text("directWatchLowGlucose", "%@: low glucose"), title) }
     static var urgentLowGlucose: String { String(format: text("directWatchUrgentLowGlucose", "%@: urgent low glucose"), title) }
+    static var highGlucose: String { String(format: text("directWatchHighGlucose", "%@: high glucose"), title) }
+    static var urgentHighGlucose: String { String(format: text("directWatchUrgentHighGlucose", "%@: urgent high glucose"), title) }
     static var exportFailedFormat: String { text("directWatchExportFailedFormat", "Cannot export Watch log: %@") }
 }

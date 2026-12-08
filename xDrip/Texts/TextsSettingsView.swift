@@ -652,6 +652,26 @@ class Texts_SettingsView {
     static let preferLargeSnoozeScreen: String = {
         return NSLocalizedString("settingsviews_prefer_large_snooze_screen", tableName: filename, bundle: Bundle.main, value: "Large Snooze Screen", comment: "alarm setting that uses an oversized snooze picker when an alarm is raised")
     }()
+
+    static let watchNotifications: String = {
+        return NSLocalizedString("settingsviews_watch_notifications", tableName: filename, bundle: Bundle.main, value: "Watch Notifications", comment: "alarm setting: Traditional or Split delivery of glucose alarms to the Apple Watch")
+    }()
+
+    static let watchNotificationsTraditional: String = {
+        return NSLocalizedString("settingsviews_watch_notifications_traditional", tableName: filename, bundle: Bundle.main, value: "Traditional", comment: "Watch Notifications option: the iPhone sounds every alarm")
+    }()
+
+    static let watchNotificationsSplit: String = {
+        return NSLocalizedString("settingsviews_watch_notifications_split", tableName: filename, bundle: Bundle.main, value: "Split", comment: "Watch Notifications option: glucose alarms go to the Watch while both devices are connected")
+    }()
+
+    static let splitWatchEscalation: String = {
+        return NSLocalizedString("settingsviews_split_watch_escalation", tableName: filename, bundle: Bundle.main, value: "Escalate to iPhone After", comment: "Split Watch Notifications: minutes without a Watch response before the iPhone sounds the alarm")
+    }()
+
+    static let watchNotificationsFooter: String = {
+        return NSLocalizedString("settingsviews_watch_notifications_footer", tableName: filename, bundle: Bundle.main, value: "Traditional: the iPhone sounds every alarm, as before. Split: while Direct to Watch is collecting and the Watch is connected, Urgent Low, Low, High and Urgent High alarms go to the Watch instead (vibration always, sound unless the Watch is in Silent Mode). The iPhone sounds the alarm itself straight away if the Watch is not connected or does not confirm the alarm, and after the escalation time if nobody opens, dismisses or snoozes it. A snooze on either device applies to both. Other alarms always use the iPhone.", comment: "footer explaining the Watch Notifications setting")
+    }()
     
     // MARK: - Section Healthkit
     

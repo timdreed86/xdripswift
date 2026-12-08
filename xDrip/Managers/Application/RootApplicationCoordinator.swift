@@ -1016,6 +1016,23 @@ import AppIntents
         watchManager?.importDirectWatchReadings = { [weak self] readings in
             self?.importDirectWatchReadings(readings) ?? []
         }
+
+        // Split Watch notifications: AlertManager decides, the Watch manager carries alarms and replies.
+        let splitWatchAlarms = SplitWatchAlarmCoordinator()
+        let watchManager = self.watchManager
+        let alertManager = self.alertManager
+        splitWatchAlarms.send = { [weak watchManager] alarm, completion in
+            guard let watchManager else { return completion(false) }
+            watchManager.sendSplitWatchAlarm(alarm, completion: completion)
+        }
+        splitWatchAlarms.watchLink = { [weak watchManager] in watchManager?.splitWatchLink ?? .disconnected }
+        alertManager?.splitWatchAlarms = splitWatchAlarms
+        alertManager?.watchAlarmSnoozesChanged = { [weak watchManager] snoozes in
+            watchManager?.sendWatchAlarmSnoozes(snoozes)
+        }
+        watchManager?.splitWatchAlarmAckReceived = { [weak alertManager] ack in
+            alertManager?.receiveWatchAlarmAck(ack)
+        }
         
     }
 

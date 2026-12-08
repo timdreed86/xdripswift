@@ -1,0 +1,126 @@
+name: Split watch alarms CI
+# Unsigned build + unit tests for the split-watch-alarms branch, compared with master.
+# Does not sign, archive or upload anything (build_xdrip.yml does that).
+# Some existing tests fail on an unsigned CI simulator on master too (keychain, time zone);
+# the gate is: no test that passes on master may fail here, and every SplitWatchAlarmTests passes.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [split-watch-alarms]
+
+concurrency:
+  group: split-alarms-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XCODE_FLAGS: CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=
+
+jobs:
+  test:
+    name: Unit tests (${{ matrix.target }})
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [branch, master]
+    steps:
+      - name: Select Xcode version
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
+
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          ref: ${{ matrix.target == 'master' && 'master' || github.sha }}
+
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          DEST_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in devices if "iOS" in k), key=lambda k: [int(p) for p in k.rsplit("iOS-", 1)[-1].split("-")])
+          for runtime in reversed(ios):
+              phones = [d for d in devices[runtime] if d["name"].startswith("iPhone")]
+              if phones:
+                  print(phones[0]["udid"]); break
+          ')
+          echo "Simulator: $DEST_ID"
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Build for testing (xdrip scheme)
+        run: |
+          set +e
+          mkdir -p build
+          xcodebuild build-for-testing -workspace xdrip.xcworkspace -scheme xdrip \
+            -destination "id=${{ steps.sim.outputs.id }}" -derivedDataPath build/dd $XCODE_FLAGS \
+            > build/xdrip-build.log 2>&1
+          rc=$?
+          grep -E "error:|\*\* (TEST )?BUILD" build/xdrip-build.log | head -100
+          [ $rc -ne 0 ] && tail -60 build/xdrip-build.log
+          exit $rc
+
+      - name: Unit tests (xdrip scheme)
+        timeout-minutes: 60
+        run: |
+          set +e
+          xcodebuild test-without-building -workspace xdrip.xcworkspace -scheme xdrip \
+            -destination "id=${{ steps.sim.outputs.id }}" -derivedDataPath build/dd \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES -maximum-test-execution-time-allowance 120 \
+            > build/xdrip-test.log 2>&1
+          echo "xcodebuild test exit code: $?"
+          grep -E "^Test Case .* passed" build/xdrip-test.log | sed -E 's/.*\[xdripTests\.([^]]+)\].*/\1/' | sort -u > build/passed.txt
+          grep -E "^Test Case .* failed" build/xdrip-test.log | sed -E 's/.*\[xdripTests\.([^]]+)\].*/\1/' | sort -u > build/failed.txt
+          grep -E "Executed [0-9]+ tests" build/xdrip-test.log | tail -1
+          echo "passed: $(wc -l < build/passed.txt)  failed: $(wc -l < build/failed.txt)"
+          cat build/failed.txt
+          # A crash or hang leaves no summary line: fail on that.
+          grep -qE "Executed [0-9]+ tests" build/xdrip-test.log
+
+      - name: Build watch app (xDrip Watch App scheme, watchOS simulator)
+        if: matrix.target == 'branch'
+        run: |
+          set +e
+          xcodebuild build -workspace xdrip.xcworkspace -scheme "xDrip Watch App" \
+            -destination "generic/platform=watchOS Simulator" -derivedDataPath build/dd $XCODE_FLAGS \
+            > build/watch-build.log 2>&1
+          rc=$?
+          grep -E "error:|\*\* BUILD" build/watch-build.log | head -100
+          [ $rc -ne 0 ] && tail -60 build/watch-build.log
+          exit $rc
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.target }}
+          path: build/*.log
+          if-no-files-found: ignore
+
+      - name: Upload test lists
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lists-${{ matrix.target }}
+          path: build/*.txt
+          if-no-files-found: ignore
+
+  compare:
+    name: No new test failures vs master
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lists-*
+      - name: Compare
+        run: |
+          echo "Failing on master (pre-existing):"; cat lists-master/failed.txt
+          echo; echo "Failing on this branch:"; cat lists-branch/failed.txt
+          new=$(comm -23 lists-branch/failed.txt lists-master/failed.txt)
+          split_failed=$(grep -c "^SplitWatchAlarmTests" lists-branch/failed.txt || true)
+          split_passed=$(grep -c "^SplitWatchAlarmTests" lists-branch/passed.txt || true)
+          echo; echo "SplitWatchAlarmTests passed: $split_passed, failed: $split_failed"
+          if [ -n "$new" ]; then echo; echo "New failures:"; echo "$new"; exit 1; fi
+          [ "$split_failed" = 0 ] && [ "$split_passed" -gt 0 ]

@@ -110,7 +110,8 @@ struct DirectWatchAlertEntry: Codable, Equatable {
 }
 
 enum DirectWatchAlertPolicy {
-    enum GlucoseAlert: String { case urgentLow, low }
+    /// Raw values cross WatchConnectivity. Add cases only at the end of the list.
+    enum GlucoseAlert: String, Codable, CaseIterable { case urgentLow, low, high, urgentHigh }
 
     /// Queued transfers do not prove a live connection. Only successful live exchanges
     /// advance this clock. At exactly sixty seconds the phone still owns notifications.
@@ -118,10 +119,16 @@ enum DirectWatchAlertPolicy {
         collecting && (lastPhoneContact.map { now.timeIntervalSince($0) > DirectWatchCollectionPolicy.phoneLinkTimeout } ?? true)
     }
 
+    /// Mirrors the phone's alert groups: an urgent alert is checked first and, while it is
+    /// cooling down or snoozed, its non-urgent partner stays silent instead of downgrading.
     static func glucoseAlert(value: Double, measuredAt: Date, now: Date,
                              urgent: DirectWatchAlertEntry?, low: DirectWatchAlertEntry?,
                              urgentEnabled: Bool, lowEnabled: Bool,
-                             lastUrgent: Date?, lastLow: Date?) -> GlucoseAlert? {
+                             lastUrgent: Date?, lastLow: Date?,
+                             high: DirectWatchAlertEntry? = nil, urgentHigh: DirectWatchAlertEntry? = nil,
+                             highEnabled: Bool = false, urgentHighEnabled: Bool = false,
+                             lastHigh: Date? = nil, lastUrgentHigh: Date? = nil,
+                             isSnoozed: (GlucoseAlert) -> Bool = { _ in false }) -> GlucoseAlert? {
         let age = now.timeIntervalSince(measuredAt)
         guard value.isFinite, value > 0, age >= -60, age <= ConstantsDirectWatch.readingDelayedAfter else { return nil }
         func cooledDown(_ date: Date?) -> Bool {
@@ -129,10 +136,16 @@ enum DirectWatchAlertPolicy {
         }
         if urgentEnabled, let urgent, value < urgent.threshold {
             // Never downgrade an urgent condition to Low while its repeat timer is active.
-            return cooledDown(lastUrgent) ? .urgentLow : nil
+            return cooledDown(lastUrgent) && !isSnoozed(.urgentLow) ? .urgentLow : nil
         }
-        if lowEnabled, let low, value < low.threshold,
-           cooledDown(lastLow), cooledDown(lastUrgent) { return .low }
+        if lowEnabled, let low, value < low.threshold {
+            return cooledDown(lastLow) && cooledDown(lastUrgent) && !isSnoozed(.low) && !isSnoozed(.urgentLow) ? .low : nil
+        }
+        if urgentHighEnabled, let urgentHigh, value > urgentHigh.threshold {
+            return cooledDown(lastUrgentHigh) && !isSnoozed(.urgentHigh) ? .urgentHigh : nil
+        }
+        if highEnabled, let high, value > high.threshold,
+           cooledDown(lastHigh), cooledDown(lastUrgentHigh), !isSnoozed(.high), !isSnoozed(.urgentHigh) { return .high }
         return nil
     }
 
@@ -141,6 +154,158 @@ enum DirectWatchAlertPolicy {
     static func missedReadingDeadline(collectedAt: Date, lastPhoneContact: Date?) -> Date {
         let missed = collectedAt.addingTimeInterval(ConstantsDirectWatch.missedReadingNotificationDelay)
         return max(missed, lastPhoneContact?.addingTimeInterval(DirectWatchCollectionPolicy.phoneLinkTimeout + 1) ?? missed)
+    }
+}
+
+// MARK: - Split Watch alarms
+
+/// Phone setting. Traditional keeps every alarm on the phone. Split sends glucose alarms to the
+/// Watch while both devices are connected, with the phone as a timed backstop.
+enum WatchAlarmMode: Int, CaseIterable {
+    case traditional = 0
+    case split = 1
+}
+
+/// Pure routing and escalation rules. The phone's AlertManager stays the only evaluator of a
+/// connected alarm (thresholds, delays, snooze); this decides which device sounds it.
+enum SplitWatchAlarmPolicy {
+    /// Same window the Watch uses for its own phone link, so both sides agree on "connected".
+    static let watchLinkWindow: TimeInterval = DirectWatchCollectionPolicy.phoneLinkTimeout
+    /// The Watch must have collected a reading recently; otherwise it may be off the wrist or idle.
+    static let watchReadingWindow: TimeInterval = 6 * 60
+    /// No delivery reply within this time counts as a failed delivery.
+    static let deliveryReplyTimeout: TimeInterval = 15
+    /// The OS-scheduled phone backstop fires this long after the in-app escalation, so a running
+    /// app replaces it with the full alarm (Override Mute, repeat) instead of doubling it.
+    static let backstopGrace: TimeInterval = 15
+    static let escalationDelayOptionsInMinutes = [2, 5, 10, 15]
+    static let defaultEscalationDelayInMinutes = 5
+
+    enum Owner: Equatable { case phone, watch }
+    enum Delivery: Equatable { case delivered, failed }
+    enum EscalationStep: Equatable { case wait(until: Date), firePhone, done }
+
+    struct Devices: OptionSet, Equatable {
+        let rawValue: Int
+        static let phone = Devices(rawValue: 1)
+        static let watch = Devices(rawValue: 2)
+    }
+
+    /// Live: the session reports the Watch reachable now, or a live exchange happened within 60 s.
+    /// The delivery reply is still required before the phone stays quiet.
+    static func watchIsLive(reachableNow: Bool, lastContact: Date?, now: Date) -> Bool {
+        reachableNow || (lastContact.map { abs(now.timeIntervalSince($0)) <= watchLinkWindow } ?? false)
+    }
+
+    static func watchIsFresh(lastReading: Date?, now: Date) -> Bool {
+        guard let lastReading else { return false }
+        let age = now.timeIntervalSince(lastReading)
+        return age >= -60 && age <= watchReadingWindow
+    }
+
+    /// Which device should sound an alarm the phone has just decided to raise.
+    static func owner(mode: WatchAlarmMode, alertIsRoutable: Bool, watchLive: Bool, watchFresh: Bool) -> Owner {
+        mode == .split && alertIsRoutable && watchLive && watchFresh ? .watch : .phone
+    }
+
+    /// After a Watch alarm: anything but a confirmed delivery fires the phone now, and an
+    /// unacknowledged delivery fires the phone at the escalation deadline.
+    static func escalationStep(delivery: Delivery, acknowledged: Bool, firstSentAt: Date,
+                               delay: TimeInterval, now: Date) -> EscalationStep {
+        if acknowledged { return .done }
+        guard delivery == .delivered else { return .firePhone }
+        let deadline = firstSentAt.addingTimeInterval(delay)
+        return now >= deadline ? .firePhone : .wait(until: deadline)
+    }
+
+    /// Whole-system view of one alarm condition, used to prove that some device always sounds
+    /// until the user responds. phoneEvaluates: the phone has a fresh reading and runs its
+    /// alarms. watchCollects: the Watch is collecting and runs its own phone-away alerts.
+    static func soundingDevices(mode: WatchAlarmMode, alertIsRoutable: Bool,
+                                phoneEvaluates: Bool, watchCollects: Bool,
+                                watchLive: Bool, watchFresh: Bool,
+                                delivery: Delivery, acknowledged: Bool,
+                                elapsed: TimeInterval, delay: TimeInterval) -> Devices {
+        if acknowledged { return [] }
+        // The Watch alerts by itself only when its live phone link has lapsed (mayNotify).
+        let watchAlone: Devices = watchCollects && !watchLive ? .watch : []
+        guard phoneEvaluates else { return watchAlone }
+        switch owner(mode: mode, alertIsRoutable: alertIsRoutable, watchLive: watchLive, watchFresh: watchFresh) {
+        case .phone:
+            return Devices.phone.union(watchAlone)
+        case .watch:
+            let start = Date(timeIntervalSince1970: 0)
+            switch escalationStep(delivery: delivery, acknowledged: false, firstSentAt: start,
+                                  delay: delay, now: start.addingTimeInterval(elapsed)) {
+            case .firePhone: return delivery == .delivered ? [.watch, .phone] : .phone
+            case .wait: return .watch
+            case .done: return []
+            }
+        }
+    }
+}
+
+/// Phone to Watch: show this alarm now. The Watch replies with deliveredKey once posted.
+struct DirectWatchSplitAlarm: Codable, Equatable {
+    static let key = "splitWatchAlarm"
+    static let deliveredKey = "splitWatchAlarmDelivered"
+    let id: String
+    let alert: DirectWatchAlertPolicy.GlucoseAlert
+    let title: String
+    let body: String
+    let raisedAt: Date
+
+    var notificationIdentifier: String { "splitWatchAlarm.\(alert.rawValue)" }
+
+    var payload: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.key: data]
+    }
+
+    static func decode(_ payload: [String: Any]) -> Self? {
+        guard let data = payload[key] as? Data, data.count <= 4096 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+/// Watch to phone: the user responded to an alarm (opened, tapped, dismissed or snoozed).
+/// alarmID is nil for the Watch's own phone-away alerts.
+struct DirectWatchSplitAlarmAck: Codable, Equatable {
+    static let key = "splitWatchAlarmAck"
+    let alarmID: String?
+    let alert: DirectWatchAlertPolicy.GlucoseAlert
+    let snoozed: Bool
+    let at: Date
+
+    var payload: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.key: data]
+    }
+
+    static func decode(_ payload: [String: Any]) -> Self? {
+        guard let data = payload[key] as? Data, data.count <= 2048 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+/// Phone to Watch: the phone's snooze state (the source of truth) for the Watch glucose alerts.
+struct DirectWatchAlarmSnoozes: Codable, Equatable {
+    static let key = "splitWatchAlarmSnoozes"
+    var until: [DirectWatchAlertPolicy.GlucoseAlert: Date] = [:]
+    var all: Date? = nil
+
+    func isSnoozed(_ alert: DirectWatchAlertPolicy.GlucoseAlert, at now: Date) -> Bool {
+        (all.map { $0 > now } ?? false) || (until[alert].map { $0 > now } ?? false)
+    }
+
+    var payload: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.key: data]
+    }
+
+    static func decode(_ payload: [String: Any]) -> Self? {
+        guard let data = payload[key] as? Data, data.count <= 2048 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
     }
 }
 
@@ -239,6 +404,8 @@ struct DirectWatchConfiguration: Codable, Equatable {
     // Missing or invalid schedules silence their alerts without stopping Bluetooth collection.
     var urgentLowSchedule: [DirectWatchAlertEntry]? = nil
     var lowSchedule: [DirectWatchAlertEntry]? = nil
+    var highSchedule: [DirectWatchAlertEntry]? = nil
+    var urgentHighSchedule: [DirectWatchAlertEntry]? = nil
 
     var transmitterFamily: DirectWatchTransmitterFamily { family ?? .g6 }
     var connectionIdentity: DirectWatchConnectionIdentity {

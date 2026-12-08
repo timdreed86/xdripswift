@@ -701,6 +701,7 @@ struct SettingsViewGroupedSettingsViewModel: SettingsViewModelProtocol, Settings
                                     SettingsViewAlertSettingsViewModel(rowGroup: .alertTypes),
                                     SettingsViewAlertSettingsViewModel(rowGroup: .alerts),
                                     SettingsViewAlertSettingsViewModel(rowGroup: .sensorHealth),
+                                    SettingsViewAlertSettingsViewModel(rowGroup: .watchNotifications),
                                     SettingsViewAlertSettingsViewModel(rowGroup: .volumeTests)
                                 ]
                             }

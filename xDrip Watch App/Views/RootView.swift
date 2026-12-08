@@ -55,6 +55,8 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 watchState.directWatchCollector.foreground()
+                // Opening the app answers any glucose alarm still on screen.
+                watchState.directWatchCollector.acknowledgeDeliveredAlarms()
                 if watchState.watchCollectionConfigured && !watchState.directWatchCollector.isPaused {
                     watchState.beginForegroundPhoneLinkCheck()
                     watchState.probePhoneLink()

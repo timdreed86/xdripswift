@@ -323,6 +323,8 @@
 		4D7C00023015000100000001 /* CalibrationReadinessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D7C00013015000100000001 /* CalibrationReadinessTests.swift */; };
 		4D7D00023016000200000001 /* BluetoothPeripheralDisplayStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D7D00013016000200000001 /* BluetoothPeripheralDisplayStatusTests.swift */; };
 		4D7E00023017000200000001 /* DexcomG6BluetoothSlotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D7E00013017000200000001 /* DexcomG6BluetoothSlotTests.swift */; };
+		5A11A1A100000000000000A4 /* SplitWatchAlarmTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A11A1A100000000000000A3 /* SplitWatchAlarmTests.swift */; };
+		5A11A1A100000000000000A2 /* SplitWatchAlarmCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A11A1A100000000000000A1 /* SplitWatchAlarmCoordinator.swift */; };
 		4D7F00023018000100000001 /* DexcomG7CalibrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D7F00013018000100000001 /* DexcomG7CalibrationTests.swift */; };
 		4D7F00043018000100000001 /* DexcomG7CalibrationMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D7F00033018000100000001 /* DexcomG7CalibrationMessages.swift */; };
 		4D8000023019000100000001 /* DexcomG7ExtendedVersionMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D8000013019000100000001 /* DexcomG7ExtendedVersionMessage.swift */; };
@@ -1325,6 +1327,8 @@
 		4D7C00013015000100000001 /* CalibrationReadinessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalibrationReadinessTests.swift; sourceTree = "<group>"; };
 		4D7D00013016000200000001 /* BluetoothPeripheralDisplayStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluetoothPeripheralDisplayStatusTests.swift; sourceTree = "<group>"; };
 		4D7E00013017000200000001 /* DexcomG6BluetoothSlotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DexcomG6BluetoothSlotTests.swift; sourceTree = "<group>"; };
+		5A11A1A100000000000000A3 /* SplitWatchAlarmTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplitWatchAlarmTests.swift; sourceTree = "<group>"; };
+		5A11A1A100000000000000A1 /* SplitWatchAlarmCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplitWatchAlarmCoordinator.swift; sourceTree = "<group>"; };
 		4D7F00013018000100000001 /* DexcomG7CalibrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DexcomG7CalibrationTests.swift; sourceTree = "<group>"; };
 		4D7F00033018000100000001 /* DexcomG7CalibrationMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DexcomG7CalibrationMessages.swift; sourceTree = "<group>"; };
 		4D8000013019000100000001 /* DexcomG7ExtendedVersionMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DexcomG7ExtendedVersionMessage.swift; sourceTree = "<group>"; };
@@ -2361,6 +2365,7 @@
 			isa = PBXGroup;
 			children = (
 				32AB35C1DDA74999ABEF88B9 /* DirectWatchBridge.swift */,
+				5A11A1A100000000000000A1 /* SplitWatchAlarmCoordinator.swift */,
 				2B7970B360C99EBC27912166 /* DirectWatchCompatibility.swift */,
 				472596042B76301F00459D12 /* WatchManager.swift */,
 				47DE41AC2B863D370041DA19 /* WatchState.swift */,
@@ -2858,6 +2863,7 @@
 				ABA4DE8668C9A16DFF21A411 /* CareLinkTests.swift */,
 				4D7B00013014000200000001 /* CGMG5SensorSessionDetectionTests.swift */,
 				4D7E00013017000200000001 /* DexcomG6BluetoothSlotTests.swift */,
+				5A11A1A100000000000000A3 /* SplitWatchAlarmTests.swift */,
 				8D5DC293D34647658C22BE59 /* DirectWatchBridgeTests.swift */,
 				4B0C00242F3B000100000001 /* DexcomG6SensorLabelTests.swift */,
 				4D7F00013018000100000001 /* DexcomG7CalibrationTests.swift */,
@@ -4814,6 +4820,7 @@
 				A77400013018000100000001 /* MissedReadingSnoozeTests.swift in Sources */,
 				4B0C00252F3B000100000001 /* DexcomG6SensorLabelTests.swift in Sources */,
 				4D7E00023017000200000001 /* DexcomG6BluetoothSlotTests.swift in Sources */,
+				5A11A1A100000000000000A4 /* SplitWatchAlarmTests.swift in Sources */,
 				CC1EA9B85F7A487E86867E63 /* DirectWatchBridgeTests.swift in Sources */,
 				396447DC1BD24F7FA986D0D2 /* DirectWatchNightscoutUploader.swift in Sources */,
 				AA2600010000000000000006 /* DirectWatchDexcomShareUploader.swift in Tests */,
@@ -5116,6 +5123,7 @@
 				F8A54AAD22D6859200934E7A /* SlopeParameters.swift in Sources */,
 				472596052B76301F00459D12 /* WatchManager.swift in Sources */,
 				CBA81ED48E274298933D189D /* DirectWatchBridge.swift in Sources */,
+				5A11A1A100000000000000A2 /* SplitWatchAlarmCoordinator.swift in Sources */,
 				ACB364A6BE794436BB7EA579 /* TextsDirectWatch.swift in Sources */,
 				A1D1EC770000000000000005 /* ConstantsDirectWatch.swift in Sources */,
 				A1D1EC770000000000000002 /* DirectWatchStatusBanner.swift in Sources */,
