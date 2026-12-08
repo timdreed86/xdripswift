@@ -8,6 +8,7 @@
 
 import SwiftUI
 import AudioToolbox
+import Combine
 
 // Alert-type Core Data and validation behavior is owned by the list and editor models.
 @MainActor
@@ -123,6 +124,9 @@ final class AlertTypeEditorViewModel: ObservableObject {
     @Published private(set) var phoneTestStatus: String?
     @Published private(set) var watchTestStatus: String?
     @Published private(set) var isWatchTestRunning = false
+    private var phoneCountdown: Task<Void, Never>?
+    private var watchCountdown: Task<Void, Never>?
+    private var watchTestReports: AnyCancellable?
 
     private struct Snapshot: Equatable {
         let enabled: Bool
@@ -177,6 +181,18 @@ final class AlertTypeEditorViewModel: ObservableObject {
             soundName = alertType.soundname
         }
         original = snapshot
+        // The outcome of the last Test on Watch for this alarm type, including a queued test the
+        // Watch showed after the editor was closed.
+        watchTestStatus = Self.lastWatchTestText(DirectWatchSettings.lastWatchTest(), alertTypeName: name)
+        watchTestReports = NotificationCenter.default.publisher(for: DirectWatchSettings.watchTestReportReceived)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, let test = notification.object as? SplitWatchLastTest, test.queued,
+                      let text = Self.lastWatchTestText(test, alertTypeName: self.name) else { return }
+                self.watchCountdown?.cancel()
+                self.isWatchTestRunning = false
+                self.watchTestStatus = text
+            }
     }
 
     /// Hides advanced rows when the alert type is disabled.
@@ -488,26 +504,75 @@ final class AlertTypeEditorViewModel: ObservableObject {
     }
 
     /// A real local notification on this phone after testDelay, sounding as a real immediate alarm.
+    /// The status line counts down each second, then says when the test was raised.
     func testOnPhone() {
         guard let alertManager, enabled else { return }
         stopSoundPlayerIfPlaying()
         alertManager.testAlarmOnPhone(testSettings, after: Self.testDelay)
-        phoneTestStatus = Texts_AlertTypeSettingsView.testOnPhoneScheduled
+        phoneCountdown?.cancel()
+        phoneCountdown = countdown(onWatch: false, show: { [weak self] in self?.phoneTestStatus = $0 }) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.phoneTestStatus = String(format: Texts_AlertTypeSettingsView.testOnPhoneRaised,
+                                           Date().addingTimeInterval(-1).formatted(date: .omitted, time: .shortened))
+        }
     }
 
-    /// Sends a test alarm to the Watch after testDelay over the live link and shows the result.
+    /// Sends a test alarm to the Watch after testDelay (counting down each second): live when the
+    /// Watch app is reachable, otherwise queued for the Watch to post when its app next wakes.
     func testOnWatch() {
         guard let alertManager, enabled, !isWatchTestRunning else { return }
         stopSoundPlayerIfPlaying()
         isWatchTestRunning = true
-        watchTestStatus = Texts_AlertTypeSettingsView.testOnWatchSending
+        watchCountdown?.cancel()
+        watchCountdown = countdown(onWatch: true, show: { [weak self] in self?.watchTestStatus = $0 }, then: nil)
         alertManager.testAlarmOnWatch(name: name, after: Self.testDelay) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.watchCountdown?.cancel()
                 self.isWatchTestRunning = false
-                self.watchTestStatus = Self.watchTestText(result)
+                // A queued test may already have a Watch report (the live copy arrived after all).
+                let queuedOutcome: String? = {
+                    guard case .queued = result else { return nil }
+                    return Self.lastWatchTestText(DirectWatchSettings.lastWatchTest(), alertTypeName: self.name)
+                }()
+                self.watchTestStatus = queuedOutcome ?? Self.watchTestText(result)
             }
         }
+    }
+
+    /// Shows testDelay → 1 once a second, then "Sending…", then runs then.
+    private func countdown(onWatch: Bool, show: @escaping @MainActor (String) -> Void,
+                           then: (@MainActor () async -> Void)?) -> Task<Void, Never> {
+        Task { @MainActor in
+            let total = Int(Self.testDelay)
+            for secondsLeft in stride(from: total, through: 0, by: -1) {
+                guard !Task.isCancelled else { return }
+                show(Self.countdownText(secondsLeft: secondsLeft, total: total, onWatch: onWatch))
+                if secondsLeft > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            }
+            guard !Task.isCancelled else { return }
+            await then?()
+        }
+    }
+
+    /// "Sending to the Watch in 5… 4… 3…" (or the iPhone text) with secondsLeft still to go; "Sending…" at zero.
+    nonisolated static func countdownText(secondsLeft: Int, total: Int, onWatch: Bool) -> String {
+        guard secondsLeft > 0 else { return Texts_AlertTypeSettingsView.testSending }
+        let counted = stride(from: max(total, secondsLeft), through: secondsLeft, by: -1).map { "\($0)…" }.joined(separator: " ")
+        return String(format: onWatch ? Texts_AlertTypeSettingsView.testOnWatchCountdown : Texts_AlertTypeSettingsView.testOnPhoneCountdown, counted)
+    }
+
+    /// The last Test on Watch for this alarm type: queued and waiting, shown at a time, or refused.
+    /// Nil for another alarm type or a live test without a queued step (its result was shown then).
+    nonisolated static func lastWatchTestText(_ test: SplitWatchLastTest?, alertTypeName: String) -> String? {
+        guard let test, test.alertTypeName == alertTypeName, test.queued else { return nil }
+        guard let report = test.report else {
+            return watchTestText(.queued(title: Texts_AlertTypeSettingsView.testAlarmNotificationTitle + alertTypeName))
+        }
+        return report.shown
+            ? String(format: Texts_AlertTypeSettingsView.testOnWatchShownAt, report.at.formatted(date: .omitted, time: .shortened))
+            : String(format: Texts_AlertTypeSettingsView.testOnWatchNotShown, report.reason ?? "-")
     }
 
     /// The specific reason, so a failed test points at the fix (Watch notification permission,
@@ -524,6 +589,8 @@ final class AlertTypeEditorViewModel: ObservableObject {
             return String(format: Texts_AlertTypeSettingsView.testOnWatchFailed, reason)
         case .noReply:
             return Texts_AlertTypeSettingsView.testOnWatchNoReply
+        case .queued(let title):
+            return String(format: Texts_AlertTypeSettingsView.testOnWatchQueued, title)
         }
     }
 

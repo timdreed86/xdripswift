@@ -140,6 +140,26 @@ private struct WatchAGPProfilePoint {
     @Published var lastUpdatedTimeString: String = ""
     @Published var lastUpdatedTimeAgoString: String = ""
     @Published var requestingDataIconColor: Color = ConstantsAppleWatch.requestingDataIconColorInactive
+    /// A glucose alarm or test that arrived while this app was in the foreground, shown in the app as
+    /// well, in case watchOS gives only the haptic and sound over its own foreground app.
+    @Published var foregroundAlarm: ForegroundAlarm?
+
+    struct ForegroundAlarm: Equatable {
+        let identifier: String
+        let title: String
+        let body: String
+        let kind: String?
+        let alarmID: String?
+        let readingAt: Date?
+    }
+
+    /// OK on the in-app copy: the same as opening the notification (a test response is ignored).
+    func answerForegroundAlarm() {
+        guard let alarm = foregroundAlarm else { return }
+        foregroundAlarm = nil
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [alarm.identifier])
+        directWatchCollector.respondToAlarm(kind: alarm.kind, alarmID: alarm.alarmID, readingAt: alarm.readingAt, snoozed: false)
+    }
     @Published var lastComplicationUpdateTimeStamp: Date = .distantPast
 
     @Published var therapyMetrics: TherapyMetricsSnapshot?
@@ -1070,6 +1090,10 @@ extension WatchStateModel: WCSessionDelegate {
 
     nonisolated func session(_: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
         DispatchQueue.main.async {
+            // Test on Watch when the app was not reachable: queued by the phone, posted here now.
+            if let test = DirectWatchSplitAlarm.decodeQueuedTest(DirectWatchCompatibility.normalized(userInfo)) {
+                self.directWatchCollector.receiveQueuedTest(test)
+            }
             self.processWatchPayloadFromDictionary(dictionary: userInfo)
         }
     }
@@ -1099,9 +1123,19 @@ extension WatchStateModel: UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Show alarms while the app is open too; otherwise watchOS would suppress them.
-    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent _: UNNotification,
+    /// Show alarms while the app is open too; otherwise watchOS would suppress them. watchOS may give
+    /// only the haptic and sound over its own foreground app, so alarms are also shown in the app.
+    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let request = notification.request
+        let content = request.content
+        if content.categoryIdentifier == ConstantsDirectWatch.alarmCategoryID {
+            let alarm = ForegroundAlarm(identifier: request.identifier, title: content.title, body: content.body,
+                                        kind: content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String,
+                                        alarmID: content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String,
+                                        readingAt: (content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:)))
+            DispatchQueue.main.async { self.foregroundAlarm = alarm }
+        }
         completionHandler([.banner, .list, .sound])
     }
 

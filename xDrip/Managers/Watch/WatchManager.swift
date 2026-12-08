@@ -20,6 +20,8 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     var importDirectWatchReadings: (([DirectWatchReading]) -> [String])?
     /// The user opened, dismissed or snoozed a glucose alarm on the Watch.
     var splitWatchAlarmAckReceived: ((DirectWatchSplitAlarmAck) -> Void)?
+    /// The Watch sent an alarm status (Split mode). Runs on the main queue after it is recorded.
+    var splitWatchAlarmStatusReceived: (() -> Void)?
     private var directWatchObservers: [NSObjectProtocol] = []
     private var lastWatchUploadStatus: [DirectWatchUploadService: DirectWatchUploadServiceStatus] = [:]
     private static let directWatchUploadSettingsKeys: [UserDefaults.Key] = [
@@ -333,10 +335,20 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             }
             if let event = DirectWatchConnectionEvent.decode(payload) { DirectWatchSettings.recordConnection(event) }
             if let status = DirectWatchAlarmStatus.decode(payload) {
-                if status != DirectWatchSettings.alarmStatus() {
-                    trace("Split Watch alarm status: notificationsAllowed=%{public}@ (%{public}@), splitMode=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, status.notificationsAllowed.description, status.authorization, status.splitMode.description)
+                // The Watch stamps a fresh status with every reading: log only what changed.
+                if !status.sameReport(as: DirectWatchSettings.alarmStatus()) {
+                    trace("Split Watch alarm status: notificationsAllowed=%{public}@ (%{public}@), splitMode=%{public}@, battery=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, status.notificationsAllowed.description, status.authorization, status.splitMode.description, status.batteryState?.rawValue ?? "not reported")
                 }
                 DirectWatchSettings.recordAlarmStatus(status)
+                self.splitWatchAlarmStatusReceived?()
+            }
+            if let report = DirectWatchSplitTestReport.decode(payload) {
+                // Queued and live copies of the same report can both arrive; recording twice is harmless.
+                trace("Split Watch test %{public}@: shown on the Watch=%{public}@ at %{public}@ %{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, report.alarmID, report.shown.description, report.at.ISO8601Format(), report.reason ?? "")
+                DirectWatchSettings.recordContact()
+                if let test = DirectWatchSettings.recordWatchTestReport(report) {
+                    NotificationCenter.default.post(name: DirectWatchSettings.watchTestReportReceived, object: test)
+                }
             }
             if let raised = DirectWatchSplitAlarmRaised.decode(payload) {
                 // Raising is not the user noticing: this never ends the phone's wait.
@@ -750,6 +762,30 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
         }, errorHandler: { error in
             finish(.failed(reason: error.localizedDescription))
         })
+    }
+
+    /// Test on Watch when the live link is not available: queued with transferUserInfo, delivered
+    /// when watchOS next wakes the xDrip Watch app. Returns nil when queued, or why it was not.
+    func queueSplitWatchTest(_ alarm: DirectWatchSplitAlarm) -> String? {
+        let payload = alarm.queuedTestPayload
+        let reason: String? = {
+            switch session.activationState {
+            case .activated: break
+            case .inactive: return "WCSession inactive"
+            default: return "WCSession not activated"
+            }
+            if !session.isPaired { return "no paired Watch" }
+            if !session.isWatchAppInstalled { return "xDrip is not installed on the Watch" }
+            if payload.isEmpty { return "not a test alarm" }
+            return nil
+        }()
+        if let reason {
+            trace("Split Watch test %{public}@ not queued: %{public}@", log: log, category: ConstantsLog.categoryWatchManager, type: .info, alarm.id, reason)
+            return reason
+        }
+        session.transferUserInfo(payload)
+        trace("Split Watch test %{public}@ queued (transferUserInfo)", log: log, category: ConstantsLog.categoryWatchManager, type: .info, alarm.id)
+        return nil
     }
 
     /// Live when possible, and always queued so an offline Watch still receives the latest state.

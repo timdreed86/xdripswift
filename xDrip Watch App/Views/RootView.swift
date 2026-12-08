@@ -64,6 +64,14 @@ struct RootView: View {
             }
             else { watchState.directWatchCollector.background() }
         }
+        .alert(watchState.foregroundAlarm?.title ?? "", isPresented: Binding(
+            get: { watchState.foregroundAlarm != nil },
+            set: { if !$0 { watchState.answerForegroundAlarm() } }
+        )) {
+            Button("OK") { watchState.answerForegroundAlarm() }
+        } message: {
+            Text(watchState.foregroundAlarm?.body ?? "")
+        }
         .onReceive(phoneLinkProbeTimer) { _ in
             if scenePhase == .active && watchState.watchCollectionConfigured && !watchState.directWatchCollector.isPaused { watchState.probePhoneLink() }
         }

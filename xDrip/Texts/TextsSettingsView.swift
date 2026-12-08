@@ -670,7 +670,7 @@ class Texts_SettingsView {
     }()
 
     static let watchNotificationsFooter: String = {
-        return NSLocalizedString("settingsviews_watch_notifications_footer_v2", tableName: filename, bundle: Bundle.main, value: "Traditional: the iPhone sounds every alarm, as before. Split: while Direct to Watch is collecting, the Watch raises Urgent Low, Low, High and Urgent High itself from its own readings, using the iPhone's alarm settings, even while the Watch app is asleep (vibration always, sound unless the Watch is in Silent Mode). The iPhone waits, and sounds the alarm itself after the escalation time unless you open, dismiss or snooze it on the Watch. The iPhone sounds straight away when the Watch has not sent a reading for 10 minutes or cannot show notifications. A snooze on either device applies to both. Other alarms always use the iPhone.", comment: "footer explaining the Watch Notifications setting")
+        return NSLocalizedString("settingsviews_watch_notifications_footer_v2", tableName: filename, bundle: Bundle.main, value: "Traditional: the iPhone sounds every alarm, as before. Split: while Direct to Watch is collecting, the Watch raises Urgent Low, Low, High and Urgent High itself from its own readings, using the iPhone's alarm settings, even while the Watch app is asleep (vibration always, sound unless the Watch is in Silent Mode). The iPhone waits, and sounds the alarm itself after the escalation time unless you open, dismiss or snooze it on the Watch. The iPhone sounds straight away when the Watch has not sent a reading or status for 10 minutes, is on its charger, or cannot show notifications. A snooze on either device applies to both. Other alarms always use the iPhone.", comment: "footer explaining the Watch Notifications setting")
     }()
 
     static let splitWatchStatusAble: String = {
@@ -695,6 +695,14 @@ class Texts_SettingsView {
 
     static let splitWatchStatusNotCollecting: String = {
         return NSLocalizedString("settingsviews_split_watch_status_not_collecting", tableName: filename, bundle: Bundle.main, value: "Watch: nothing received for %@, so the iPhone sounds alarms straight away.", comment: "Split Watch Notifications status: no Watch reading or contact for 10 minutes; %@ is the time since")
+    }()
+
+    static let splitWatchStatusOnCharger: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_on_charger", tableName: filename, bundle: Bundle.main, value: "Watch is charging — iPhone alarms directly.", comment: "Split Watch Notifications status: the Watch is on its charger, so the iPhone does not wait for it")
+    }()
+
+    static let splitWatchStatusStale: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_stale", tableName: filename, bundle: Bundle.main, value: "Watch: last alarm status %@ ago (more than 10 minutes), so the iPhone sounds alarms straight away.", comment: "Split Watch Notifications status: the Watch's alarm status is too old; %@ is the time since")
     }()
 
     static let splitWatchLastRaised: String = {

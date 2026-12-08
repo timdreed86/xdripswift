@@ -1030,6 +1030,10 @@ import AppIntents
             guard let watchManager else { return completion(.notReachable(reason: "no Watch connection on this iPhone")) }
             watchManager.sendSplitWatchAlarm(alarm, completion: completion)
         }
+        splitWatchAlarms.queueTest = { [weak watchManager] alarm in
+            guard let watchManager else { return "no Watch connection on this iPhone" }
+            return watchManager.queueSplitWatchTest(alarm)
+        }
         splitWatchAlarms.watchLink = { [weak watchManager] in watchManager?.splitWatchLink ?? .disconnected }
         alertManager?.splitWatchAlarms = splitWatchAlarms
         alertManager?.watchAlarmSnoozesChanged = { [weak watchManager] snoozes in
@@ -1037,6 +1041,11 @@ import AppIntents
         }
         watchManager?.splitWatchAlarmAckReceived = { [weak alertManager] ack in
             alertManager?.receiveWatchAlarmAck(ack)
+        }
+        // A Watch that reports it is on its charger (or whose status is stale) cannot answer:
+        // alarms waiting for it sound on the phone now instead of at the escalation time.
+        watchManager?.splitWatchAlarmStatusReceived = { [weak splitWatchAlarms] in
+            splitWatchAlarms?.escalateIfWatchCannotAlarm()
         }
         
     }

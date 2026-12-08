@@ -77,6 +77,10 @@ enum TextsDirectWatch {
     static var splitModeExplanation: String {
         text("directWatchSplitModeExplanation", "Split: this Watch raises Urgent Low, Low, High and Urgent High from its own readings, using the iPhone's alarm settings. Open, dismiss or snooze the alarm here, or the iPhone sounds it after %d minutes.")
     }
+    static var watchCharging: String {
+        text("directWatchWatchCharging", "Watch is charging — iPhone alarms directly")
+    }
+
     static var notificationsNotAllowed: String {
         text("directWatchNotificationsNotAllowed", "Notifications for xDrip are off on this Watch, so it cannot sound any alarm. Turn them on in the Watch app on iPhone > Notifications > xDrip.")
     }

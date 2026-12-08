@@ -145,6 +145,8 @@ import WatchKit
     init(uploadCoordinator: DirectWatchUploadCoordinator? = nil) {
         self.uploadCoordinator = uploadCoordinator ?? DirectWatchUploadCoordinator()
         super.init()
+        // Split alarms: the phone treats a Watch on its charger as unable to alarm.
+        WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         // Pausing collection holds both queues. A request already sent can still finish.
         self.uploadCoordinator.nightscoutUploader.collectionAllowsUpload = { [weak self] in
             self?.collectionAllowsCloudUpload == true && self?.uploadCoordinator.cloudUploadEnabled == true
@@ -1307,8 +1309,10 @@ import WatchKit
                        readingAt: reading.measuredAt, mgDl: reading.mgDl)
             }
         }
-        // Keep the phone's view current after a background launch, where foreground() never runs.
-        if alarmStatus == nil || alarmStatus?.splitMode != split { refreshAlarmStatus() }
+        // Keep the phone's view current after a background launch, where foreground() never runs,
+        // and tell it at once when the Watch went onto or came off its charger. watchOS has no
+        // battery change notification, so the state is checked at every reading (about 5 minutes).
+        refreshAlarmStatus()
         sync()
     }
 
@@ -1389,14 +1393,32 @@ import WatchKit
             DispatchQueue.main.async {
                 guard let self else { return }
                 let status = DirectWatchAlarmStatus(notificationsAllowed: allowed, authorization: authorization,
-                                                    splitMode: self.splitAlarmMode, at: Date())
-                let changed = status.notificationsAllowed != self.alarmStatus?.notificationsAllowed
-                    || status.authorization != self.alarmStatus?.authorization || status.splitMode != self.alarmStatus?.splitMode
+                                                    splitMode: self.splitAlarmMode, at: Date(),
+                                                    batteryState: Self.currentBatteryState())
+                let changed = !status.sameReport(as: self.alarmStatus)
                 self.alarmStatus = status
                 guard changed else { return }
-                self.log("Alarm status: notificationsAllowed=\(allowed), \(authorization), split=\(status.splitMode)")
+                self.log("Alarm status: notificationsAllowed=\(allowed), \(authorization), split=\(status.splitMode), battery=\(status.batteryState?.rawValue ?? "unknown")")
                 self.sendToPhone(status.payload)
             }
+        }
+    }
+
+    /// The alarm status for a message to the phone, stamped now with the current battery state.
+    /// The phone only trusts a status from the last 10 minutes, so every message carries a fresh one.
+    private var currentAlarmStatusPayload: [String: Any] {
+        alarmStatus?.refreshed(batteryState: Self.currentBatteryState(), splitMode: splitAlarmMode, at: Date()).payload ?? [:]
+    }
+
+    static func currentBatteryState() -> DirectWatchBatteryState {
+        let device = WKInterfaceDevice.current()
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        switch device.batteryState {
+        case .charging: return .charging
+        case .full: return .full
+        case .unplugged: return .unplugged
+        case .unknown: return .unknown
+        @unknown default: return .unknown
         }
     }
 
@@ -1434,19 +1456,14 @@ import WatchKit
                     return
                 }
                 if alarm.isTest {
-                    let content = UNMutableNotificationContent()
-                    content.title = alarm.title
-                    content.body = alarm.body
-                    content.sound = .default
-                    content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
-                    content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
-                                        ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
-                    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: alarm.notificationIdentifier, content: content, trigger: nil)) { error in
-                        DispatchQueue.main.async {
-                            self.log("Split alarm test posted=\(error == nil) \(error?.localizedDescription ?? "")")
-                            reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
-                                  : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
-                        }
+                    guard !self.postedTestIDs.contains(alarm.id) else {
+                        self.log("Split alarm test \(alarm.id) already posted")
+                        reply([DirectWatchSplitAlarm.deliveredKey: alarm.id])
+                        return
+                    }
+                    self.postTest(alarm) { error in
+                        reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
+                              : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
                     }
                     return
                 }
@@ -1455,6 +1472,57 @@ import WatchKit
                     reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
                           : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
                 }
+            }
+        }
+    }
+
+    /// A test the phone queued (transferUserInfo) because the Watch app was not reachable. watchOS
+    /// delivers it when it next wakes this app, for example for a reading: the Watch then posts the
+    /// test itself, as it does real Split alarms, and reports back to the phone. Posted once per test.
+    func receiveQueuedTest(_ alarm: DirectWatchSplitAlarm) {
+        guard SplitWatchQueuedTestPolicy.shouldPost(alarm, alreadyPosted: postedTestIDs, now: Date()) else {
+            log("Queued test \(alarm.id) not posted (already posted or older than \(Int(SplitWatchQueuedTestPolicy.maximumAge / 60)) minutes)")
+            return
+        }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized && settings.alertSetting != .disabled
+            let reason = "notifications for xDrip are not allowed on the Watch (authorizationStatus=\(Self.describe(settings.authorizationStatus)), alerts=\(settings.alertSetting == .enabled ? "on" : "off"))"
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard allowed else {
+                    self.log("Queued test \(alarm.id) refused: \(reason)")
+                    self.refreshAlarmStatus()
+                    self.sendToPhone(DirectWatchSplitTestReport(alarmID: alarm.id, shown: false, at: Date(), reason: reason).payload)
+                    return
+                }
+                self.postTest(alarm) { _ in }
+            }
+        }
+    }
+
+    /// Test alarm IDs already posted (live or queued), newest last.
+    private var postedTestIDs: [String] {
+        UserDefaults.standard.stringArray(forKey: ConstantsDirectWatch.postedTestAlarmIDsKey) ?? []
+    }
+
+    /// Posts a test notification with the same content, category and test ID whether it came live or
+    /// queued; responses to it are ignored (no snooze, no escalation). Reports the result to the phone.
+    private func postTest(_ alarm: DirectWatchSplitAlarm, completion: @escaping (Error?) -> Void) {
+        // Remember before posting, so a live and a queued copy arriving together cannot both post.
+        UserDefaults.standard.set(SplitWatchQueuedTestPolicy.remember(alarm.id, in: postedTestIDs), forKey: ConstantsDirectWatch.postedTestAlarmIDsKey)
+        let content = UNMutableNotificationContent()
+        content.title = alarm.title
+        content.body = alarm.body
+        content.sound = .default
+        content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
+        content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
+                            ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: alarm.notificationIdentifier, content: content, trigger: nil)) { error in
+            DispatchQueue.main.async { [weak self] in
+                self?.log("Split alarm test \(alarm.id) posted=\(error == nil) \(error?.localizedDescription ?? "")")
+                self?.sendToPhone(DirectWatchSplitTestReport(alarmID: alarm.id, shown: error == nil, at: Date(),
+                                                             reason: error?.localizedDescription).payload)
+                completion(error)
             }
         }
     }
@@ -1527,7 +1595,7 @@ import WatchKit
         let session = WCSession.default
         if session.activationState == .activated && session.isReachable {
             session.sendMessage(DirectWatchCompatibility.outgoing(["directWatchStatus": "\(status); pending=\(pendingCount)"].merging(uploadCoordinator.statusPayload, uniquingKeysWith: { _, new in new }).merging(collectionControl?.payload ?? [:], uniquingKeysWith: { _, new in new })
-                .merging(alarmStatus?.payload ?? [:], uniquingKeysWith: { _, new in new })
+                .merging(currentAlarmStatusPayload, uniquingKeysWith: { _, new in new })
                 .merging(connectionEventPayload, uniquingKeysWith: { _, new in new })), replyHandler: { [weak self] response in
                 DispatchQueue.main.async {
                     self?.recordLivePhoneContact()
@@ -1602,7 +1670,7 @@ import WatchKit
         guard !batch.isEmpty, let data = try? encoder.encode(batch) else { return nil }
         // The alarm status rides along, so the phone learns it from queued batches too.
         return (batch.count, ["directWatchReadings": data].merging(connectionEventPayload, uniquingKeysWith: { _, new in new })
-            .merging(alarmStatus?.payload ?? [:], uniquingKeysWith: { _, new in new }))
+            .merging(currentAlarmStatusPayload, uniquingKeysWith: { _, new in new }))
     }
 
     private func queuePendingBatch() {

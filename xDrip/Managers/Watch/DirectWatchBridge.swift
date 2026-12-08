@@ -214,6 +214,9 @@ enum SplitWatchAlarmPolicy {
     /// A Watch reading or any Watch message (live or queued) within this window: the Watch is
     /// collecting, so it evaluates the same readings as the phone.
     static let watchCollectingWindow: TimeInterval = 10 * 60
+    /// A Watch alarm status older than this no longer shows that the Watch can alarm now (for
+    /// example a Watch just put on its charger). The Watch sends a fresh status with every reading.
+    static let alarmStatusMaximumAge: TimeInterval = 10 * 60
     /// Test on Watch: no reply within this time is reported as no reply.
     static let liveTestReplyTimeout: TimeInterval = 15
     /// The OS-scheduled phone backstop fires this long after the in-app escalation, so a running
@@ -244,6 +247,10 @@ enum SplitWatchAlarmPolicy {
         case splitNotConfirmed
         /// No Watch reading or message within watchCollectingWindow.
         case notCollecting(lastHeard: Date?)
+        /// The Watch reported that it is on its charger (charging or full), so nobody is wearing it.
+        case onCharger
+        /// The Watch's last alarm status is older than alarmStatusMaximumAge (or from the future).
+        case statusStale(at: Date)
     }
 
     static func watchIsCollecting(lastReading: Date?, lastContact: Date?, now: Date) -> Bool {
@@ -256,8 +263,11 @@ enum SplitWatchAlarmPolicy {
                                 status: DirectWatchAlarmStatus?, now: Date) -> WatchCapability {
         guard configured else { return .notConfigured }
         guard let status else { return .noStatus }
+        let statusAge = now.timeIntervalSince(status.at)
+        guard statusAge >= -60 && statusAge <= alarmStatusMaximumAge else { return .statusStale(at: status.at) }
         guard status.notificationsAllowed else { return .notificationsOff(authorization: status.authorization) }
         guard status.splitMode else { return .splitNotConfirmed }
+        guard !status.isOnCharger else { return .onCharger }
         guard watchIsCollecting(lastReading: lastReading, lastContact: lastContact, now: now) else {
             return .notCollecting(lastHeard: [lastReading, lastContact].compactMap { $0 }.max())
         }
@@ -322,6 +332,76 @@ enum SplitWatchTestResult: Equatable {
     case failed(reason: String)
     /// No reply within liveTestReplyTimeout.
     case noReply
+    /// Not delivered live; queued with transferUserInfo. The Watch posts it when watchOS next wakes
+    /// the xDrip Watch app (the same way real Split alarms reach the Watch) and reports back.
+    case queued(title: String)
+
+    /// Whether a live result means the test should also go by the queued path. Refused (the Watch
+    /// answered that it cannot post notifications) and delivered do not; the Watch was reached.
+    var fallsBackToQueue: Bool {
+        switch self {
+        case .delivered, .refused, .queued: return false
+        case .notReachable, .failed, .noReply: return true
+        }
+    }
+}
+
+/// Settings > Alarm Types "Test on Watch": how a test goes to the Watch. Live when the Watch app is
+/// reachable now; otherwise queued, which wakes the Watch app at its next opportunity.
+enum SplitWatchTestRoute: Equatable {
+    case live
+    case queued
+
+    static func route(reachableNow: Bool) -> Self { reachableNow ? .live : .queued }
+}
+
+/// Watch to phone: what happened to a test alarm (live or queued) on the Watch.
+struct DirectWatchSplitTestReport: Codable, Equatable {
+    static let key = "splitWatchTestReport"
+    let alarmID: String
+    /// The Watch posted the test notification. False: refused, with reason.
+    let shown: Bool
+    let at: Date
+    var reason: String? = nil
+
+    var payload: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.key: data]
+    }
+
+    static func decode(_ payload: [String: Any]) -> Self? {
+        guard let data = payload[key] as? Data, data.count <= 2048 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+/// Phone side: the last Test on Watch, kept so the alarm type editor shows its outcome when reopened.
+struct SplitWatchLastTest: Codable, Equatable {
+    let alarmID: String
+    let alertTypeName: String
+    let sentAt: Date
+    var queued: Bool
+    var report: DirectWatchSplitTestReport? = nil
+}
+
+/// Watch side: whether a test alarm received by the queued path should be posted now. Only tests
+/// are ever queued (real alarms are raised by the Watch from its own readings); each test is posted
+/// once even if it arrives both live and queued; a test that waited longer than maximumAge (Watch
+/// off or away for a long time) is dropped rather than shown out of context.
+enum SplitWatchQueuedTestPolicy {
+    static let maximumAge: TimeInterval = 60 * 60
+    /// How many recent test IDs the Watch remembers for dedupe.
+    static let rememberedIDs = 20
+
+    static func shouldPost(_ alarm: DirectWatchSplitAlarm, alreadyPosted: [String], now: Date) -> Bool {
+        guard alarm.isTest, !alreadyPosted.contains(alarm.id) else { return false }
+        let age = now.timeIntervalSince(alarm.raisedAt)
+        return age >= -5 * 60 && age <= maximumAge
+    }
+
+    static func remember(_ id: String, in posted: [String]) -> [String] {
+        Array((posted.filter { $0 != id } + [id]).suffix(rememberedIDs))
+    }
 }
 
 /// Phone to Watch, live only: the phone raised this alarm now. An optimisation for a reachable
@@ -338,6 +418,21 @@ struct DirectWatchSplitAlarm: Codable, Equatable {
     let raisedAt: Date
     /// The phone's reading for this alarm. Optional for older payloads and tests.
     var readingAt: Date? = nil
+
+    /// Phone to Watch, queued (transferUserInfo): a test that could not go live. Its own key, so
+    /// only tests ever take the queued path.
+    static let queuedTestKey = "splitWatchAlarmQueuedTest"
+
+    var queuedTestPayload: [String: Any] {
+        guard isTest, let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.queuedTestKey: data]
+    }
+
+    static func decodeQueuedTest(_ payload: [String: Any]) -> Self? {
+        guard let data = payload[queuedTestKey] as? Data, data.count <= 4096,
+              let alarm = try? JSONDecoder().decode(Self.self, from: data), alarm.isTest else { return nil }
+        return alarm
+    }
 
     /// Test alarms from Settings > Alarm Types carry this ID prefix. Both devices ignore responses
     /// to them: no snooze, no escalation.
@@ -422,6 +517,24 @@ struct DirectWatchAlarmStatus: Codable, Equatable {
     /// The Watch has Split mode from the phone's configuration.
     let splitMode: Bool
     let at: Date
+    /// WKInterfaceDevice battery state. Nil from older Watch builds.
+    var batteryState: DirectWatchBatteryState? = nil
+
+    /// Charging or full: the Watch is on its charger, not on a wrist.
+    var isOnCharger: Bool { batteryState == .charging || batteryState == .full }
+
+    /// Same content apart from the time it was stamped.
+    func sameReport(as other: DirectWatchAlarmStatus?) -> Bool {
+        guard let other else { return false }
+        return notificationsAllowed == other.notificationsAllowed && authorization == other.authorization
+            && splitMode == other.splitMode && batteryState == other.batteryState
+    }
+
+    /// The same report stamped now with the current battery state, for the next message to the phone.
+    func refreshed(batteryState: DirectWatchBatteryState?, splitMode: Bool, at date: Date) -> DirectWatchAlarmStatus {
+        DirectWatchAlarmStatus(notificationsAllowed: notificationsAllowed, authorization: authorization,
+                               splitMode: splitMode, at: date, batteryState: batteryState)
+    }
 
     var payload: [String: Any] {
         guard let data = try? JSONEncoder().encode(self) else { return [:] }
@@ -432,6 +545,11 @@ struct DirectWatchAlarmStatus: Codable, Equatable {
         guard let data = payload[key] as? Data, data.count <= 2048 else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
     }
+}
+
+/// Watch battery state, as WKInterfaceDevice reports it.
+enum DirectWatchBatteryState: String, Codable {
+    case unknown, unplugged, charging, full
 }
 
 /// Phone to Watch: the phone's snooze state (the source of truth) for the Watch glucose alerts.
@@ -815,6 +933,10 @@ enum DirectWatchSettings {
     static let alarmStatusKey = "directWatch.splitAlarmStatus"
     /// The Watch's latest DirectWatchSplitAlarmRaised, as encoded data, for the settings status.
     static let lastRaisedAlarmKey = "directWatch.splitAlarmLastRaised"
+    /// The last Test on Watch and its outcome, as encoded SplitWatchLastTest.
+    static let lastWatchTestKey = "directWatch.splitAlarmLastTest"
+    /// Posted on the main queue when a Watch test report arrives.
+    static let watchTestReportReceived = Notification.Name("DirectWatchSplitTestReportReceived")
 
     static var readingImportBlocked: Bool { UserDefaults.standard.bool(forKey: DirectWatchUploadSettings.blockPhoneSyncKey) }
     static func blockReadingImport(_ blocked: Bool) {
@@ -923,6 +1045,23 @@ enum DirectWatchSettings {
 
     static func lastRaisedAlarm(in defaults: UserDefaults = .standard) -> DirectWatchSplitAlarmRaised? {
         defaults.data(forKey: lastRaisedAlarmKey).flatMap { try? JSONDecoder().decode(DirectWatchSplitAlarmRaised.self, from: $0) }
+    }
+
+    static func recordWatchTest(_ test: SplitWatchLastTest, in defaults: UserDefaults = .standard) {
+        defaults.set(try? JSONEncoder().encode(test), forKey: lastWatchTestKey)
+    }
+
+    static func lastWatchTest(in defaults: UserDefaults = .standard) -> SplitWatchLastTest? {
+        defaults.data(forKey: lastWatchTestKey).flatMap { try? JSONDecoder().decode(SplitWatchLastTest.self, from: $0) }
+    }
+
+    /// Attaches a Watch report to the last test when the IDs match. Returns the updated test.
+    @discardableResult
+    static func recordWatchTestReport(_ report: DirectWatchSplitTestReport, in defaults: UserDefaults = .standard) -> SplitWatchLastTest? {
+        guard var test = lastWatchTest(in: defaults), test.alarmID == report.alarmID else { return nil }
+        test.report = report
+        recordWatchTest(test, in: defaults)
+        return test
     }
 
     /// The phone's view of whether the Watch can sound Split alarms, from what the Watch last

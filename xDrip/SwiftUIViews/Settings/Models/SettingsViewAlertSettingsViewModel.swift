@@ -323,6 +323,11 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
         case .notCollecting(let lastHeard):
             status = String(format: Texts_SettingsView.splitWatchStatusNotCollecting,
                             lastHeard.map { "\(Int(now.timeIntervalSince($0) / 60)) \(Texts_Common.minutes)" } ?? "-")
+        case .onCharger:
+            status = Texts_SettingsView.splitWatchStatusOnCharger
+        case .statusStale(let at):
+            status = String(format: Texts_SettingsView.splitWatchStatusStale,
+                            "\(max(0, Int(now.timeIntervalSince(at) / 60))) \(Texts_Common.minutes)")
         }
         guard let raised = DirectWatchSettings.lastRaisedAlarm() else { return status }
         return status + " " + String(format: Texts_SettingsView.splitWatchLastRaised, raised.alert.rawValue,

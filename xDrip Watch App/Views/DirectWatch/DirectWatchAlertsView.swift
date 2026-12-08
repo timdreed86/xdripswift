@@ -23,6 +23,11 @@ struct DirectWatchAlertsView: View {
                             Text(TextsDirectWatch.notificationsNotAllowed)
                                 .foregroundStyle(.red)
                         }
+                        if collector.splitAlarmMode && collector.alarmStatus?.isOnCharger == true {
+                            // The iPhone does not wait for a Watch on its charger.
+                            Text(TextsDirectWatch.watchCharging)
+                                .foregroundStyle(.orange)
+                        }
                         if collector.splitAlarmMode {
                             Text(String(format: TextsDirectWatch.splitModeExplanation,
                                         collector.configuration?.splitEscalationMinutes ?? 5))
