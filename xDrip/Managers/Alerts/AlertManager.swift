@@ -1045,9 +1045,10 @@ public class AlertManager: NSObject {
 
     var isTestAlarmSounding: Bool { testAlarmCycleID != nil }
 
-    /// Settings > Alarm Types "Test on Watch". After delay, sends a test alarm over the live Watch
-    /// link. Real Split alarms do not use this link: the Watch raises them from its own readings.
-    /// The completion runs on the main queue with what happened. Responses on the Watch are ignored.
+    /// Settings > Alarm Types "Test on Watch". After delay, sends a test alarm to the Watch: live
+    /// when its app is reachable, otherwise queued so the Watch posts it when its app next wakes.
+    /// The completion runs on the main queue with what happened. Responses on the Watch are ignored:
+    /// a test never snoozes and never starts or ends an escalation.
     func testAlarmOnWatch(name: String, after delay: TimeInterval, completion: @escaping (SplitWatchTestResult) -> Void) {
         guard let splitWatchAlarms else {
             DispatchQueue.main.async { completion(.notReachable(reason: "no Watch connection on this iPhone")) }
@@ -1055,7 +1056,8 @@ public class AlertManager: NSObject {
         }
         let title = Texts_AlertTypeSettingsView.testAlarmNotificationTitle + name
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            splitWatchAlarms.sendTest(title: title, body: Texts_AlertTypeSettingsView.testAlarmNotificationBody, completion: completion)
+            splitWatchAlarms.sendTest(title: title, body: Texts_AlertTypeSettingsView.testAlarmNotificationBody,
+                                      alertTypeName: name, completion: completion)
         }
     }
 

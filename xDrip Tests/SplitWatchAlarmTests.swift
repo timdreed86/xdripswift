@@ -369,6 +369,7 @@ final class SplitWatchAlarmTests: XCTestCase {
         var sent: [(DirectWatchSplitAlarm, (SplitWatchTestResult) -> Void)] { box.sent }
         let box: SentBox
         let link: LinkBox
+        let defaults: UserDefaults
     }
 
     private final class Clock { var date = Date(timeIntervalSince1970: 1_000_000) }
@@ -389,7 +390,7 @@ final class SplitWatchAlarmTests: XCTestCase {
         let coordinator = SplitWatchAlarmCoordinator(notificationCenter: center, defaults: defaults, now: { clock.date })
         coordinator.watchLink = { link.link }
         coordinator.send = { alarm, completion in box.sent.append((alarm, completion)) }
-        return Harness(coordinator: coordinator, center: center, clock: clock, box: box, link: link)
+        return Harness(coordinator: coordinator, center: center, clock: clock, box: box, link: link, defaults: defaults)
     }
 
     /// The phone's reading for these alarms: 20 seconds before the phone evaluates it.
@@ -574,7 +575,7 @@ final class SplitWatchAlarmTests: XCTestCase {
         for mode in WatchAlarmMode.allCases {
             for result: SplitWatchTestResult in [.delivered, .refused(reason: "authorizationStatus=denied"),
                                                  .notReachable(reason: "isReachable=false"), .failed(reason: "x")] {
-                let harness = try makeHarness(mode: mode)
+                let harness = try makeHarness(mode: mode, reachable: true)
                 var results: [SplitWatchTestResult] = []
                 harness.coordinator.sendTest(title: "TEST: Loud", body: "") { results.append($0) }
                 XCTAssertEqual(harness.sent.count, 1)
@@ -641,5 +642,209 @@ final class SplitWatchAlarmTests: XCTestCase {
         harness.coordinator.escalateOverdue()
         XCTAssertEqual(fired, 0)
         withExtendedLifetime(core) {}
+    }
+
+    // MARK: - Test on Watch: countdown, live or queued, dedupe and reports
+
+    func testCountdownTextCountsDownEachSecondThenSays_Sending() {
+        let total = 5
+        XCTAssertEqual(AlertTypeEditorViewModel.countdownText(secondsLeft: 5, total: total, onWatch: true),
+                       String(format: Texts_AlertTypeSettingsView.testOnWatchCountdown, "5…"))
+        XCTAssertEqual(AlertTypeEditorViewModel.countdownText(secondsLeft: 3, total: total, onWatch: true),
+                       String(format: Texts_AlertTypeSettingsView.testOnWatchCountdown, "5… 4… 3…"))
+        XCTAssertTrue(AlertTypeEditorViewModel.countdownText(secondsLeft: 1, total: total, onWatch: true).contains("5… 4… 3… 2… 1…"))
+        XCTAssertTrue(AlertTypeEditorViewModel.countdownText(secondsLeft: 2, total: total, onWatch: false).contains("5… 4… 3… 2…"))
+        XCTAssertNotEqual(AlertTypeEditorViewModel.countdownText(secondsLeft: 2, total: total, onWatch: false),
+                          AlertTypeEditorViewModel.countdownText(secondsLeft: 2, total: total, onWatch: true))
+        XCTAssertEqual(AlertTypeEditorViewModel.countdownText(secondsLeft: 0, total: total, onWatch: true), Texts_AlertTypeSettingsView.testSending)
+        XCTAssertEqual(AlertTypeEditorViewModel.countdownText(secondsLeft: 0, total: total, onWatch: false), Texts_AlertTypeSettingsView.testSending)
+    }
+
+    func testTestRouteIsLiveOnlyWhenReachableAndFallsBackToQueueWhenTheWatchWasNotReached() {
+        XCTAssertEqual(SplitWatchTestRoute.route(reachableNow: true), .live)
+        XCTAssertEqual(SplitWatchTestRoute.route(reachableNow: false), .queued)
+        XCTAssertFalse(SplitWatchTestResult.delivered.fallsBackToQueue)
+        XCTAssertFalse(SplitWatchTestResult.refused(reason: "denied").fallsBackToQueue, "the Watch answered: queuing cannot help")
+        XCTAssertFalse(SplitWatchTestResult.queued(title: "TEST: Loud").fallsBackToQueue)
+        XCTAssertTrue(SplitWatchTestResult.notReachable(reason: "isReachable=false").fallsBackToQueue)
+        XCTAssertTrue(SplitWatchTestResult.failed(reason: "x").fallsBackToQueue)
+        XCTAssertTrue(SplitWatchTestResult.noReply.fallsBackToQueue)
+    }
+
+    func testQueuedTestPostsOnceOnlyForFreshTests() {
+        let test = DirectWatchSplitAlarm.test(title: "TEST: Loud", body: "", at: now)
+        XCTAssertTrue(SplitWatchQueuedTestPolicy.shouldPost(test, alreadyPosted: [], now: now.addingTimeInterval(4 * 60)))
+        XCTAssertFalse(SplitWatchQueuedTestPolicy.shouldPost(test, alreadyPosted: [test.id], now: now), "live and queued copies post once")
+        XCTAssertFalse(SplitWatchQueuedTestPolicy.shouldPost(test, alreadyPosted: [], now: now.addingTimeInterval(61 * 60)),
+                       "a test that waited over an hour is dropped")
+        let real = DirectWatchSplitAlarm(id: UUID().uuidString, alert: .urgentLow, title: "URGENT LOW", body: "", raisedAt: now)
+        XCTAssertFalse(SplitWatchQueuedTestPolicy.shouldPost(real, alreadyPosted: [], now: now), "only tests take the queued path")
+
+        var posted: [String] = []
+        for index in 0..<30 { posted = SplitWatchQueuedTestPolicy.remember("id\(index)", in: posted) }
+        posted = SplitWatchQueuedTestPolicy.remember("id29", in: posted)
+        XCTAssertEqual(posted.count, SplitWatchQueuedTestPolicy.rememberedIDs)
+        XCTAssertEqual(posted.last, "id29")
+        XCTAssertEqual(Set(posted).count, posted.count)
+    }
+
+    func testQueuedTestPayloadCarriesOnlyTests() {
+        let test = DirectWatchSplitAlarm.test(title: "TEST: Loud", body: "body", at: now)
+        XCTAssertEqual(DirectWatchSplitAlarm.decodeQueuedTest(test.queuedTestPayload), test)
+        XCTAssertNil(DirectWatchSplitAlarm.decode(test.queuedTestPayload), "a queued test is not a live alarm message")
+        XCTAssertNil(DirectWatchSplitAlarm.decodeQueuedTest(test.payload))
+        let real = DirectWatchSplitAlarm(id: UUID().uuidString, alert: .low, title: "LOW", body: "", raisedAt: now)
+        XCTAssertTrue(real.queuedTestPayload.isEmpty, "a real alarm is never queued")
+        let report = DirectWatchSplitTestReport(alarmID: test.id, shown: true, at: now)
+        XCTAssertEqual(DirectWatchSplitTestReport.decode(report.payload), report)
+    }
+
+    private final class QueueBox { var queued: [DirectWatchSplitAlarm] = []; var refusal: String? }
+
+    func testUnreachableWatchGetsTheTestQueued() throws {
+        let harness = try makeHarness(reachable: false)
+        let queue = QueueBox()
+        var results: [SplitWatchTestResult] = []
+        harness.coordinator.queueTest = { queue.queued.append($0); return nil }
+        harness.coordinator.sendTest(title: "TEST: Loud", body: "", alertTypeName: "Loud") { results.append($0) }
+        drainMainQueue()
+        XCTAssertTrue(harness.sent.isEmpty, "no live attempt while the Watch app is not reachable")
+        XCTAssertEqual(queue.queued.count, 1)
+        XCTAssertTrue(queue.queued[0].isTest)
+        XCTAssertEqual(results, [.queued(title: "TEST: Loud")])
+        let last = try XCTUnwrap(DirectWatchSettings.lastWatchTest(in: harness.defaults))
+        XCTAssertEqual(last.alarmID, queue.queued[0].id)
+        XCTAssertTrue(last.queued)
+        XCTAssertEqual(last.alertTypeName, "Loud")
+        XCTAssertTrue(harness.center.added.isEmpty, "a test schedules no phone backstop")
+        harness.clock.date = harness.clock.date.addingTimeInterval(3600)
+        harness.coordinator.escalateOverdue()
+        XCTAssertTrue(harness.center.added.isEmpty, "a test never escalates")
+    }
+
+    func testLiveTestThatDoesNotReachTheWatchIsQueuedAndAnsweredLiveTestIsNot() throws {
+        for (live, expected) in [(SplitWatchTestResult.notReachable(reason: "gone"), SplitWatchTestResult.queued(title: "TEST: Loud")),
+                                 (.failed(reason: "x"), .queued(title: "TEST: Loud")),
+                                 (.delivered, .delivered),
+                                 (.refused(reason: "denied"), .refused(reason: "denied"))] {
+            let harness = try makeHarness(reachable: true)
+            let queue = QueueBox()
+            var results: [SplitWatchTestResult] = []
+            harness.coordinator.queueTest = { queue.queued.append($0); return nil }
+            harness.coordinator.sendTest(title: "TEST: Loud", body: "", alertTypeName: "Loud") { results.append($0) }
+            XCTAssertEqual(harness.sent.count, 1, "reachable: live first")
+            harness.sent[0].1(live)
+            harness.sent[0].1(.delivered)
+            drainMainQueue()
+            XCTAssertEqual(results, [expected], "\(live)")
+            XCTAssertEqual(queue.queued.map(\.id), expected == .queued(title: "TEST: Loud") ? [harness.sent[0].0.id] : [],
+                           "the queued copy has the live test's ID, so the Watch posts it once")
+        }
+    }
+
+    func testTestThatCannotBeQueuedReportsTheLiveReason() throws {
+        let harness = try makeHarness(reachable: false)
+        let queue = QueueBox()
+        queue.refusal = "no paired Watch"
+        var results: [SplitWatchTestResult] = []
+        harness.coordinator.queueTest = { queue.queued.append($0); return queue.refusal }
+        harness.coordinator.sendTest(title: "TEST: Loud", body: "", alertTypeName: "Loud") { results.append($0) }
+        drainMainQueue()
+        guard case .notReachable = results.first, results.count == 1 else { return XCTFail("\(results)") }
+    }
+
+    func testWatchReportIsKeptForTheMatchingTestAndShownWhenTheEditorReopens() throws {
+        let harness = try makeHarness(reachable: false)
+        let queue = QueueBox()
+        harness.coordinator.queueTest = { queue.queued.append($0); return nil }
+        harness.coordinator.sendTest(title: "TEST: Loud", body: "", alertTypeName: "Loud") { _ in }
+        drainMainQueue()
+        let id = try XCTUnwrap(queue.queued.first?.id)
+        XCTAssertNil(DirectWatchSettings.recordWatchTestReport(DirectWatchSplitTestReport(alarmID: "test.other", shown: true, at: now), in: harness.defaults))
+        let queuedText = AlertTypeEditorViewModel.lastWatchTestText(DirectWatchSettings.lastWatchTest(in: harness.defaults), alertTypeName: "Loud")
+        XCTAssertEqual(queuedText, AlertTypeEditorViewModel.watchTestText(.queued(title: "TEST: Loud")))
+        XCTAssertTrue(queuedText?.contains("TEST: Loud") == true)
+
+        let shownAt = now.addingTimeInterval(120)
+        let updated = try XCTUnwrap(DirectWatchSettings.recordWatchTestReport(DirectWatchSplitTestReport(alarmID: id, shown: true, at: shownAt), in: harness.defaults))
+        XCTAssertEqual(updated.report?.at, shownAt)
+        let reopened = AlertTypeEditorViewModel.lastWatchTestText(DirectWatchSettings.lastWatchTest(in: harness.defaults), alertTypeName: "Loud")
+        XCTAssertEqual(reopened, String(format: Texts_AlertTypeSettingsView.testOnWatchShownAt, shownAt.formatted(date: .omitted, time: .shortened)))
+        XCTAssertNil(AlertTypeEditorViewModel.lastWatchTestText(DirectWatchSettings.lastWatchTest(in: harness.defaults), alertTypeName: "Quiet"),
+                     "another alarm type's editor does not show it")
+        let refused = SplitWatchLastTest(alarmID: id, alertTypeName: "Loud", sentAt: now, queued: true,
+                                         report: DirectWatchSplitTestReport(alarmID: id, shown: false, at: now, reason: "alerts=off"))
+        XCTAssertTrue(AlertTypeEditorViewModel.lastWatchTestText(refused, alertTypeName: "Loud")?.contains("alerts=off") == true)
+        let live = SplitWatchLastTest(alarmID: id, alertTypeName: "Loud", sentAt: now, queued: false)
+        XCTAssertNil(AlertTypeEditorViewModel.lastWatchTestText(live, alertTypeName: "Loud"), "a live result was already shown")
+    }
+
+    // MARK: - Watch on its charger
+
+    func testWatchOnItsChargerCannotAlarmSoThePhoneSoundsNow() {
+        let fresh = now.addingTimeInterval(-60)
+        func capability(_ battery: DirectWatchBatteryState?) -> Policy.WatchCapability {
+            let report = DirectWatchAlarmStatus(notificationsAllowed: true, authorization: "authorizationStatus=authorized",
+                                                splitMode: true, at: now, batteryState: battery)
+            return Policy.watchCapability(configured: true, lastReading: fresh, lastContact: nil, status: report, now: now)
+        }
+        XCTAssertEqual(capability(.charging), .onCharger)
+        XCTAssertEqual(capability(.full), .onCharger)
+        XCTAssertEqual(capability(.unplugged), .able)
+        XCTAssertEqual(capability(.unknown), .able)
+        XCTAssertEqual(capability(nil), .able, "an older Watch build without battery state: the status age still applies")
+        XCTAssertEqual(Policy.owner(mode: .split, alertIsRoutable: true, capability: .onCharger), .phone)
+    }
+
+    func testAlarmStatusOlderThanTenMinutesMeansTheWatchCannotAlarm() {
+        let fresh = now.addingTimeInterval(-60)
+        func capability(statusAt: Date) -> Policy.WatchCapability {
+            let status = DirectWatchAlarmStatus(notificationsAllowed: true, authorization: "authorizationStatus=authorized",
+                                                splitMode: true, at: statusAt, batteryState: .unplugged)
+            return Policy.watchCapability(configured: true, lastReading: fresh, lastContact: nil, status: status, now: now)
+        }
+        XCTAssertEqual(capability(statusAt: now.addingTimeInterval(-Policy.alarmStatusMaximumAge)), .able)
+        let old = now.addingTimeInterval(-Policy.alarmStatusMaximumAge - 1)
+        XCTAssertEqual(capability(statusAt: old), .statusStale(at: old), "a Watch put on its charger after its last status")
+        let future = now.addingTimeInterval(120)
+        XCTAssertEqual(capability(statusAt: future), .statusStale(at: future))
+        XCTAssertEqual(Policy.owner(mode: .split, alertIsRoutable: true, capability: .statusStale(at: old)), .phone)
+    }
+
+    func testAlarmStatusCarriesTheBatteryStateAndOlderPayloadsStillDecode() throws {
+        let status = DirectWatchAlarmStatus(notificationsAllowed: true, authorization: "a", splitMode: true, at: now, batteryState: .charging)
+        XCTAssertEqual(DirectWatchAlarmStatus.decode(status.payload), status)
+        XCTAssertTrue(status.isOnCharger)
+        let older = DirectWatchAlarmStatus(notificationsAllowed: true, authorization: "a", splitMode: true, at: now)
+        XCTAssertNil(DirectWatchAlarmStatus.decode(older.payload)?.batteryState)
+        XCTAssertFalse(older.isOnCharger)
+        XCTAssertTrue(status.sameReport(as: status.refreshed(batteryState: .charging, splitMode: true, at: now.addingTimeInterval(300))),
+                      "a fresh stamp alone is not a change")
+        XCTAssertFalse(status.sameReport(as: status.refreshed(batteryState: .unplugged, splitMode: true, at: now)))
+        XCTAssertEqual(status.refreshed(batteryState: .unplugged, splitMode: true, at: now.addingTimeInterval(300)).at, now.addingTimeInterval(300))
+    }
+
+    func testWaitingAlarmSoundsOnThePhoneAsSoonAsTheWatchGoesOnItsCharger() throws {
+        let harness = try makeHarness()
+        var fired = 0
+        XCTAssertTrue(offer(harness) { fired += 1 })
+        harness.coordinator.escalateIfWatchCannotAlarm()
+        XCTAssertEqual(fired, 0, "the Watch can still alarm")
+        harness.link.link = .init(reachableNow: false, capability: .onCharger)
+        harness.coordinator.escalateIfWatchCannotAlarm()
+        XCTAssertEqual(fired, 1, "the phone does not wait out the escalation time")
+        XCTAssertTrue(harness.center.removedPending.contains(SplitWatchAlarmCoordinator.backstopIdentifier(for: .urgentLow)))
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "once")
+        XCTAssertFalse(offer(harness) { fired += 1 }, "the next alarm sounds on the phone straight away")
+    }
+
+    func testAlarmCheckAlsoSoundsAWaitingAlarmWhenTheWatchStatusWentStale() throws {
+        let harness = try makeHarness()
+        var fired = 0
+        XCTAssertTrue(offer(harness) { fired += 1 })
+        harness.link.link = .init(reachableNow: false, capability: .statusStale(at: harness.clock.date))
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1)
     }
 }

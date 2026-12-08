@@ -42,13 +42,23 @@ class Texts_AlertTypeSettingsView {
 
     static let testOnWatch = NSLocalizedString("alerttypesettingsview_testonwatch", tableName: filename, bundle: .main, value: "Test on Watch", comment: "Button that sends a test alarm with this alarm type to the Apple Watch")
 
-    static let testOnPhoneScheduled = NSLocalizedString("alerttypesettingsview_testonphonescheduled", tableName: filename, bundle: .main, value: "Test alarm in 5 seconds. You can lock the iPhone now.", comment: "Shown after tapping Test on iPhone")
+    static let testOnPhoneCountdown = NSLocalizedString("alerttypesettingsview_testonphonecountdown", tableName: filename, bundle: .main, value: "Test alarm on this iPhone in %@ You can lock the iPhone now.", comment: "Countdown after tapping Test on iPhone; %@ is the countdown so far, for example 5… 4… 3…")
 
-    static let testOnWatchSending = NSLocalizedString("alerttypesettingsview_testonwatchsending", tableName: filename, bundle: .main, value: "Sending to the Watch in 5 seconds…", comment: "Shown after tapping Test on Watch, while waiting for the Watch")
+    static let testSending = NSLocalizedString("alerttypesettingsview_testsending", tableName: filename, bundle: .main, value: "Sending…", comment: "Shown when the test countdown reaches zero")
+
+    static let testOnPhoneRaised = NSLocalizedString("alerttypesettingsview_testonphoneraised", tableName: filename, bundle: .main, value: "Test alarm raised on this iPhone at %@.", comment: "Shown after the iPhone test alarm was raised; %@ is the time")
+
+    static let testOnWatchCountdown = NSLocalizedString("alerttypesettingsview_testonwatchcountdown", tableName: filename, bundle: .main, value: "Sending to the Watch in %@", comment: "Countdown after tapping Test on Watch; %@ is the countdown so far, for example 5… 4… 3…")
+
+    static let testOnWatchQueued = NSLocalizedString("alerttypesettingsview_testonwatchqueued", tableName: filename, bundle: .main, value: "Queued: the Watch will show %@ when its app next wakes (usually within 5 minutes, at its next reading). This is the same way real Split alarms reach you.", comment: "Shown when the Watch test was queued; %@ is the test notification title, for example TEST: Loud")
+
+    static let testOnWatchShownAt = NSLocalizedString("alerttypesettingsview_testonwatchshownat", tableName: filename, bundle: .main, value: "The Watch showed the test at %@.", comment: "Shown when the Watch reported it showed a queued test; %@ is the time")
+
+    static let testOnWatchNotShown = NSLocalizedString("alerttypesettingsview_testonwatchnotshown", tableName: filename, bundle: .main, value: "The Watch could not show the test: %@", comment: "Shown when the Watch reported it could not show a queued test; %@ is the reason")
 
     static let testOnWatchDelivered = NSLocalizedString("alerttypesettingsview_testonwatchdelivered", tableName: filename, bundle: .main, value: "Delivered now: the Watch confirmed it showed the test alarm.", comment: "Shown when the Watch confirmed it showed the test alarm")
 
-    static let testOnWatchNotReachable = NSLocalizedString("alerttypesettingsview_testonwatchnotreachable_reason", tableName: filename, bundle: .main, value: "Not sent: %@. This live test needs xDrip open on the Watch. Real Split alarms do not depend on it: the Watch raises them from its own readings while its app is asleep.", comment: "Shown when the test could not be sent live to the Watch; %@ is the WatchConnectivity reason")
+    static let testOnWatchNotReachable = NSLocalizedString("alerttypesettingsview_testonwatchnotreachable_reason", tableName: filename, bundle: .main, value: "Not sent: %@. Real Split alarms do not depend on this link: the Watch raises them from its own readings while its app is asleep.", comment: "Shown when the test could not be sent live to the Watch; %@ is the WatchConnectivity reason")
 
     static let testOnWatchRefused = NSLocalizedString("alerttypesettingsview_testonwatchrefused", tableName: filename, bundle: .main, value: "The Watch refused: %@. Until notifications for xDrip are allowed on the Watch (Watch app on iPhone > Notifications > xDrip), the Watch cannot sound any alarm and the iPhone sounds them all.", comment: "Shown when the Watch replied that it cannot post the test alarm; %@ is its reason")
 

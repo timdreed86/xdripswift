@@ -45,6 +45,11 @@ struct xDrip_Watch_AppApp: App {
         .backgroundTask(.bluetoothAlert) {
             await watchState.directWatchCollector.handleBluetoothBackground()
         }
+        // watchOS wakes the app in the background to deliver queued transferUserInfo content, for
+        // example a queued Test on Watch: keep the task open until that content is handled.
+        .backgroundTask(.watchConnectivity) {
+            await watchState.handleWatchConnectivityBackground()
+        }
         #endif
 
         // assign the custom view controller to show all watch notifications with snoozeCategory (which will be most of them)

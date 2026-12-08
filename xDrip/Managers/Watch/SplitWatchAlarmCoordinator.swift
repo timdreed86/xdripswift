@@ -34,6 +34,9 @@ final class SplitWatchAlarmCoordinator {
 
     /// Sends an alarm live. Real alarms do not depend on it; tests report its result.
     var send: ((DirectWatchSplitAlarm, @escaping (SplitWatchTestResult) -> Void) -> Void)?
+    /// Queues a test with transferUserInfo, delivered when watchOS next wakes the Watch app.
+    /// Returns nil when queued, or the reason it could not be queued. Only tests use it.
+    var queueTest: ((DirectWatchSplitAlarm) -> String?)?
     var watchLink: () -> WatchLink = { .disconnected }
 
     /// One unanswered alarm per kind. Repeats keep the first deadline.
@@ -134,25 +137,60 @@ final class SplitWatchAlarmCoordinator {
         return true
     }
 
-    /// Settings > Alarm Types "Test on Watch": a live send only, with no episode, backstop or
-    /// escalation. The completion runs once on the main queue with what happened.
-    func sendTest(title: String, body: String, completion: @escaping (SplitWatchTestResult) -> Void) {
+    /// Settings > Alarm Types "Test on Watch", with no episode, backstop or escalation. Live when
+    /// the Watch app is reachable now; otherwise, or when the live send does not reach the Watch,
+    /// queued with transferUserInfo so the Watch posts it itself when its app next wakes (as for
+    /// real Split alarms). The Watch posts each test once. The completion runs once on the main
+    /// queue. The test is recorded so its Watch report can be shown later.
+    func sendTest(title: String, body: String, alertTypeName: String = "", completion: @escaping (SplitWatchTestResult) -> Void) {
         let alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
         let replyLock = NSLock()
         var answered = false
-        let finish: (SplitWatchTestResult) -> Void = { [log = self.log] result in
+        let finish: (SplitWatchTestResult) -> Void = { [log = self.log, defaults = self.defaults] result in
             replyLock.lock()
             let first = !answered
             answered = true
             replyLock.unlock()
             guard first else { return }
-            trace("split watch alarm: test result %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, String(describing: result))
+            if case .queued = result {
+                // Keep a report that already arrived (a live copy the Watch showed after the live timeout).
+                var test = DirectWatchSettings.lastWatchTest(in: defaults).flatMap { $0.alarmID == alarm.id ? $0 : nil }
+                    ?? SplitWatchLastTest(alarmID: alarm.id, alertTypeName: alertTypeName, sentAt: alarm.raisedAt, queued: true)
+                test.queued = true
+                DirectWatchSettings.recordWatchTest(test, in: defaults)
+            }
+            trace("split watch alarm: test %{public}@ result %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alarm.id, String(describing: result))
             DispatchQueue.main.async { completion(result) }
         }
-        guard let send else { return finish(.notReachable(reason: "no Watch connection on this iPhone")) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.liveTestReplyTimeout) { finish(.noReply) }
-        trace("split watch alarm: sending a test alarm to the Watch", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
-        send(alarm, finish)
+        // Recorded before sending, so a report that arrives before the result still matches.
+        DirectWatchSettings.recordWatchTest(SplitWatchLastTest(alarmID: alarm.id, alertTypeName: alertTypeName,
+                                                               sentAt: alarm.raisedAt, queued: false), in: defaults)
+        let queue: (SplitWatchTestResult) -> Void = { [weak self] liveResult in
+            guard let self, let queueTest = self.queueTest else { return finish(liveResult) }
+            if let reason = queueTest(alarm) {
+                trace("split watch alarm: test could not be queued: %{public}@", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, reason)
+                return finish(liveResult)
+            }
+            trace("split watch alarm: test queued for the Watch (live: %{public}@)", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, String(describing: liveResult))
+            finish(.queued(title: title))
+        }
+        let route = SplitWatchTestRoute.route(reachableNow: watchLink().reachableNow && send != nil)
+        guard route == .live, let send else {
+            return queue(.notReachable(reason: send == nil ? "no Watch connection on this iPhone" : "WCSession isReachable=false"))
+        }
+        let liveLock = NSLock()
+        var liveAnswered = false
+        let liveFinish: (SplitWatchTestResult) -> Void = { result in
+            liveLock.lock()
+            let first = !liveAnswered
+            liveAnswered = true
+            liveLock.unlock()
+            guard first else { return }
+            if result.fallsBackToQueue { queue(result) } else { finish(result) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + SplitWatchAlarmPolicy.liveTestReplyTimeout) { liveFinish(.noReply) }
+        trace("split watch alarm: sending test %{public}@ to the Watch live", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alarm.id)
+        send(alarm, liveFinish)
     }
 
     /// The user responded (opened, dismissed or snoozed). respondedAt and readingAt come from a
@@ -183,8 +221,23 @@ final class SplitWatchAlarmCoordinator {
         GlucoseAlert.allCases.forEach { end($0, fire: false) }
     }
 
+    /// The Watch can no longer alarm (for example it reported that it is on its charger, or its
+    /// status went stale): every alarm still waiting for it sounds on the phone now.
+    func escalateIfWatchCannotAlarm() {
+        let capability = watchLink().capability
+        guard capability != .able else { return }
+        lock.lock()
+        let waiting = Array(episodes.keys)
+        lock.unlock()
+        waiting.forEach {
+            trace("split watch alarm: %{public}@ was waiting for the Watch, which can no longer alarm (%{public}@), phone sounds now", log: log, category: ConstantsLog.categoryAlertManager, type: .info, $0.rawValue, String(describing: capability))
+            end($0, fire: true)
+        }
+    }
+
     /// Run on every alarm check: a suspended app may have missed its in-app timer.
     func escalateOverdue() {
+        escalateIfWatchCannotAlarm()
         let date = now()
         let delay = escalationDelay
         lock.lock()

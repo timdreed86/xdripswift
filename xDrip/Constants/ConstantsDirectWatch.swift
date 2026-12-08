@@ -43,6 +43,8 @@ enum ConstantsDirectWatch {
     /// Reading time of the last glucose alarm posted per kind (dedupe of own and live-copy alarms).
     static let lastRaisedReadingsKey = "directWatch.lastRaisedAlarmReadings"
     static let alarmSnoozesKey = "directWatch.alarmSnoozes"
+    /// IDs of the latest test alarms posted, so a test that arrives live and queued posts once.
+    static let postedTestAlarmIDsKey = "directWatch.postedTestAlarmIDs"
     /// A Watch snooze while the phone is away. The phone replaces it with its own snooze period.
     static let localAlarmSnoozeInterval: TimeInterval = 30 * 60
     static let sensorNotificationIDs = ["directWatch.sensor", "g6Watch.sensor"]
