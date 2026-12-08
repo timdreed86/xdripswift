@@ -1,0 +1,68 @@
+name: Split watch alarms CI
+# Unsigned build + unit tests for the split-watch-alarms branch.
+# Does not sign, archive or upload anything (build_xdrip.yml does that).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [split-watch-alarms]
+
+concurrency:
+  group: split-alarms-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests (xdrip) + watch build
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - name: Select Xcode version
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
+
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: List simulators
+        run: xcrun simctl list devices available | grep -E "iPhone|Watch" | head -20
+
+      - name: Unit tests (xdrip scheme, iOS simulator)
+        run: |
+          set +e
+          mkdir -p build
+          DEST_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; ids=[x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")]; print(ids[-1])')
+          echo "Simulator: $DEST_ID"
+          xcodebuild test \
+            -workspace xdrip.xcworkspace \
+            -scheme xdrip \
+            -destination "id=$DEST_ID" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > build/xdrip-test.log 2>&1
+          rc=$?
+          grep -E "error:|Test Case .*(failed|Split|DirectWatch)|Executed|\*\* TEST" build/xdrip-test.log | tail -200
+          exit $rc
+
+      - name: Build watch app (xDrip Watch App scheme, watchOS simulator)
+        run: |
+          set +e
+          mkdir -p build
+          xcodebuild build \
+            -workspace xdrip.xcworkspace \
+            -scheme "xDrip Watch App" \
+            -destination "generic/platform=watchOS Simulator" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > build/watch-build.log 2>&1
+          rc=$?
+          grep -E "error:|\*\* BUILD" build/watch-build.log | tail -100
+          exit $rc
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: split-alarms-ci-logs
+          path: build/*.log
+          if-no-files-found: ignore
