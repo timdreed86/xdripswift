@@ -1048,26 +1048,15 @@ public class AlertManager: NSObject {
     /// Settings > Alarm Types "Test on Watch". After delay, sends a test alarm over the live Watch
     /// link. Real Split alarms do not use this link: the Watch raises them from its own readings.
     /// The completion runs on the main queue with what happened. Responses on the Watch are ignored.
-    func testAlarmOnWatch(name: String, soundName: String?, after delay: TimeInterval, completion: @escaping (SplitWatchTestResult) -> Void) {
+    func testAlarmOnWatch(name: String, after delay: TimeInterval, completion: @escaping (SplitWatchTestResult) -> Void) {
         guard let splitWatchAlarms else {
             DispatchQueue.main.async { completion(.notReachable(reason: "no Watch connection on this iPhone")) }
             return
         }
         let title = Texts_AlertTypeSettingsView.testAlarmNotificationTitle + name
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            splitWatchAlarms.sendTest(title: title, body: Texts_AlertTypeSettingsView.testAlarmNotificationBody,
-                                      phoneSound: Self.soundFileName(forAlertTypeSoundName: soundName), completion: completion)
+            splitWatchAlarms.sendTest(title: title, body: Texts_AlertTypeSettingsView.testAlarmNotificationBody, completion: completion)
         }
-    }
-
-    /// The sound file an alarm type plays, as checkAlertAndFire resolves it: nil for the iOS default
-    /// sound, "" for no sound, otherwise the file in ConstantsSounds (xdripalert.aif if not found).
-    static func soundFileName(forAlertTypeSoundName soundName: String?) -> String? {
-        guard let soundName else { return nil }
-        guard !soundName.isEmpty else { return "" }
-        let sounds = ConstantsSounds.allSoundsBySoundNameAndFileName()
-        guard let index = sounds.soundNames.firstIndex(of: soundName) else { return "xdripalert.aif" }
-        return sounds.fileNames[index]
     }
 
     // MARK: - private helper functions
@@ -1477,9 +1466,7 @@ public class AlertManager: NSObject {
             // Split Watch notifications: a connected Watch sounds immediate glucose alarms and the
             // phone escalates if nobody answers. Every other case sounds on the phone right now.
             if delayInSecondsToUse == 0, let splitWatchAlert = alertKind.splitWatchAlert, let splitWatchAlarms,
-               splitWatchAlarms.offerToWatch(alert: splitWatchAlert, readingAt: lastBgReading?.timeStamp,
-                                             phoneSound: Self.soundFileName(forAlertTypeSoundName: applicableAlertType.soundname),
-                                             title: content.title, body: content.body,
+               splitWatchAlarms.offerToWatch(alert: splitWatchAlert, readingAt: lastBgReading?.timeStamp, title: content.title, body: content.body,
                                              backstopContent: splitWatchBackstopContent(from: content, soundFileName: soundToSet),
                                              firePhone: soundOnPhone) {
                 trace("in checkAlert, alert '%{public}@' left to the Watch, phone escalates if unanswered (Split Watch notifications)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())

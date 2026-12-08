@@ -7,18 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		5A11A1A2000000000000B000 /* xdripalert.aif in Resources */ = {isa = PBXBuildFile; fileRef = F8B3A7C5226CC0B7004BA588 /* xdripalert.aif */; };
-		5A11A1A2000000000000B001 /* Emergency_Alarm.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824371024CB7A8400BED341 /* Emergency_Alarm.caf */; };
-		5A11A1A2000000000000B002 /* Alarm_Buzzer.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824373224CB7A8D00BED341 /* Alarm_Buzzer.caf */; };
-		5A11A1A2000000000000B003 /* Burglar_Alarm_Siren_1.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824370324CB7A8000BED341 /* Burglar_Alarm_Siren_1.caf */; };
-		5A11A1A2000000000000B004 /* Sci-Fi_Alarm_Loop_1.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824375024CB7A9300BED341 /* Sci-Fi_Alarm_Loop_1.caf */; };
-		5A11A1A2000000000000B005 /* Pager_Beeps.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824372A24CB7A8B00BED341 /* Pager_Beeps.caf */; };
-		5A11A1A2000000000000B006 /* shortlow1.caf in Resources */ = {isa = PBXBuildFile; fileRef = F8B3A7BC226CC0B7004BA588 /* shortlow1.caf */; };
-		5A11A1A2000000000000B007 /* shorthigh1.caf in Resources */ = {isa = PBXBuildFile; fileRef = F8B3A7BE226CC0B7004BA588 /* shorthigh1.caf */; };
-		5A11A1A2000000000000B008 /* Siri_Alert_Urgent_Low_Glucose.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824370524CB7A8100BED341 /* Siri_Alert_Urgent_Low_Glucose.caf */; };
-		5A11A1A2000000000000B009 /* Siri_Alert_Low_Glucose.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824376924CB7A9800BED341 /* Siri_Alert_Low_Glucose.caf */; };
-		5A11A1A2000000000000B00A /* Siri_Alert_High_Glucose.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824375B24CB7A9600BED341 /* Siri_Alert_High_Glucose.caf */; };
-		5A11A1A2000000000000B00B /* Siri_Alert_Urgent_High_Glucose.caf in Resources */ = {isa = PBXBuildFile; fileRef = F824374424CB7A9100BED341 /* Siri_Alert_Urgent_High_Glucose.caf */; };
 		A19A00370000000000000001 /* RepeatingAlarmTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19A00370000000000000002 /* RepeatingAlarmTests.swift */; };
 		7E7760013000000100000001 /* SensorExpiryReminderManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E7760013000000100000002 /* SensorExpiryReminderManager.swift */; };
 		7E7760013000000100000003 /* SensorExpiryReminderManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E7760013000000100000004 /* SensorExpiryReminderManagerTests.swift */; };
@@ -4443,18 +4431,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				5A11A1A2000000000000B000 /* xdripalert.aif in Resources */,
-				5A11A1A2000000000000B001 /* Emergency_Alarm.caf in Resources */,
-				5A11A1A2000000000000B002 /* Alarm_Buzzer.caf in Resources */,
-				5A11A1A2000000000000B003 /* Burglar_Alarm_Siren_1.caf in Resources */,
-				5A11A1A2000000000000B004 /* Sci-Fi_Alarm_Loop_1.caf in Resources */,
-				5A11A1A2000000000000B005 /* Pager_Beeps.caf in Resources */,
-				5A11A1A2000000000000B006 /* shortlow1.caf in Resources */,
-				5A11A1A2000000000000B007 /* shorthigh1.caf in Resources */,
-				5A11A1A2000000000000B008 /* Siri_Alert_Urgent_Low_Glucose.caf in Resources */,
-				5A11A1A2000000000000B009 /* Siri_Alert_Low_Glucose.caf in Resources */,
-				5A11A1A2000000000000B00A /* Siri_Alert_High_Glucose.caf in Resources */,
-				5A11A1A2000000000000B00B /* Siri_Alert_Urgent_High_Glucose.caf in Resources */,
 				47A6AC442B7D430D0047A4BA /* HomeView.strings in Resources */,
 				47A6ABE92B790CC70047A4BA /* Preview Assets.xcassets in Resources */,
 				47EDD1492BDD56C800C5A286 /* WatchApp.strings in Resources */,

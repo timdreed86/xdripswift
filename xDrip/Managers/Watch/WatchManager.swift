@@ -240,8 +240,7 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             let types = AlertTypesAccessor(coreDataManager: coreDataManager)
             func schedule(_ kind: AlertKind) -> [DirectWatchAlertEntry] {
                 entries.getAllEntries(forAlertKind: kind, alertTypesAccessor: types).map {
-                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value), phoneEnabled: $0.alertType.enabled,
-                                          phoneSound: AlertManager.soundFileName(forAlertTypeSoundName: $0.alertType.soundname))
+                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value), phoneEnabled: $0.alertType.enabled)
                 }
             }
             current.urgentLowSchedule = schedule(.verylow)

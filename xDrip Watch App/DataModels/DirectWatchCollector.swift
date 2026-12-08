@@ -1303,14 +1303,8 @@ import WatchKit
                     repeatInterval: DirectWatchAlertPolicy.repeatInterval(splitMode: split)),
                !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) {
                 let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
-                let entry: DirectWatchAlertEntry? = switch alert {
-                case .urgentLow: urgent
-                case .low: low
-                case .high: high
-                case .urgentHigh: urgentHigh
-                }
                 notify(title: Self.title(for: alert), body: value, identifier: "directWatch.\(alert.rawValue)", alert: alert,
-                       readingAt: reading.measuredAt, mgDl: reading.mgDl, phoneSound: entry?.phoneSound)
+                       readingAt: reading.measuredAt, mgDl: reading.mgDl)
             }
         }
         // Keep the phone's view current after a background launch, where foreground() never runs.
@@ -1340,12 +1334,13 @@ import WatchKit
     /// not let apps override it). Records it for the repeat interval and dedupe, and in Split mode
     /// tells the phone it was raised (the phone keeps waiting for a response).
     private func notify(title: String, body: String, identifier: String, alert: DirectWatchAlertPolicy.GlucoseAlert,
-                        readingAt: Date?, mgDl: Double?, phoneSound: String?, alarmID: String? = nil, completion: ((Error?) -> Void)? = nil) {
+                        readingAt: Date?, mgDl: Double?, alarmID: String? = nil, completion: ((Error?) -> Void)? = nil) {
         let now = Date()
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = Self.alarmSound(phoneFile: phoneSound, alert: alert)
+        // watchOS offers no custom notification sounds (UNNotificationSound(named:) is unavailable).
+        content.sound = .default
         content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
         var userInfo: [String: Any] = [ConstantsDirectWatch.alarmKindUserInfoKey: alert.rawValue]
         if let alarmID { userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] = alarmID }
@@ -1373,14 +1368,6 @@ import WatchKit
                 completion?(error)
             }
         }
-    }
-
-    /// The phone alarm type's sound, or the closest bundled one. Falls back to the default sound
-    /// when the file is not in this build. Silent Mode on the Watch still silences it.
-    private nonisolated static func alarmSound(phoneFile: String?, alert: DirectWatchAlertPolicy.GlucoseAlert) -> UNNotificationSound {
-        guard let file = DirectWatchAlarmSound.watchFile(phoneFile: phoneFile, alert: alert),
-              Bundle.main.url(forResource: file, withExtension: nil) != nil else { return .default }
-        return UNNotificationSound(named: UNNotificationSoundName(file))
     }
 
     /// Queued so the phone gets it even while its app is suspended, and live too when reachable.
@@ -1450,8 +1437,7 @@ import WatchKit
                     let content = UNMutableNotificationContent()
                     content.title = alarm.title
                     content.body = alarm.body
-                    // The same sound a real alarm of this alarm type plays on the Watch.
-                    content.sound = Self.alarmSound(phoneFile: alarm.phoneSound, alert: alarm.alert)
+                    content.sound = .default
                     content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
                     content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
                                         ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
@@ -1465,7 +1451,7 @@ import WatchKit
                     return
                 }
                 self.notify(title: alarm.title, body: alarm.body, identifier: alarm.notificationIdentifier, alert: alarm.alert,
-                            readingAt: alarm.readingAt, mgDl: nil, phoneSound: alarm.phoneSound, alarmID: alarm.id) { error in
+                            readingAt: alarm.readingAt, mgDl: nil, alarmID: alarm.id) { error in
                     reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
                           : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
                 }

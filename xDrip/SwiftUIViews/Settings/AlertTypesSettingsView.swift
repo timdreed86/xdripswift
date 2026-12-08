@@ -501,7 +501,7 @@ final class AlertTypeEditorViewModel: ObservableObject {
         stopSoundPlayerIfPlaying()
         isWatchTestRunning = true
         watchTestStatus = Texts_AlertTypeSettingsView.testOnWatchSending
-        alertManager.testAlarmOnWatch(name: name, soundName: soundName, after: Self.testDelay) { [weak self] result in
+        alertManager.testAlarmOnWatch(name: name, after: Self.testDelay) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isWatchTestRunning = false

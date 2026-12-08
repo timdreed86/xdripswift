@@ -74,7 +74,7 @@ final class SplitWatchAlarmCoordinator {
     /// - parameter readingAt: the reading that raised the alarm, to match Watch responses to it.
     /// - returns: false when the phone must sound it now, as in Traditional mode. true when the
     ///   phone waits for the Watch; firePhone is then called later if nobody answers.
-    func offerToWatch(alert: GlucoseAlert, readingAt: Date?, phoneSound: String? = nil, title: String, body: String,
+    func offerToWatch(alert: GlucoseAlert, readingAt: Date?, title: String, body: String,
                       backstopContent: UNNotificationContent, firePhone: @escaping () -> Void) -> Bool {
         let date = now()
         let link = watchLink()
@@ -126,8 +126,7 @@ final class SplitWatchAlarmCoordinator {
         // Optimisation only: a reachable Watch also gets a live copy, in case its own reading is
         // late or missing. It posts each kind once per reading. The wait above does not depend on it.
         if link.reachableNow, let send {
-            let alarm = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: title, body: body, raisedAt: date,
-                                              readingAt: readingAt, phoneSound: phoneSound)
+            let alarm = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: title, body: body, raisedAt: date, readingAt: readingAt)
             send(alarm) { [log = self.log] result in
                 trace("split watch alarm: live copy of %{public}@: %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, String(describing: result))
             }
@@ -137,10 +136,8 @@ final class SplitWatchAlarmCoordinator {
 
     /// Settings > Alarm Types "Test on Watch": a live send only, with no episode, backstop or
     /// escalation. The completion runs once on the main queue with what happened.
-    func sendTest(title: String, body: String, phoneSound: String? = nil, completion: @escaping (SplitWatchTestResult) -> Void) {
-        var alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
-        // The test plays the sound a real alarm of this type plays on the Watch.
-        alarm.phoneSound = phoneSound
+    func sendTest(title: String, body: String, completion: @escaping (SplitWatchTestResult) -> Void) {
+        let alarm = DirectWatchSplitAlarm.test(title: title, body: body, at: now())
         let replyLock = NSLock()
         var answered = false
         let finish: (SplitWatchTestResult) -> Void = { [log = self.log] result in

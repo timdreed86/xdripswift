@@ -241,32 +241,6 @@ final class SplitWatchAlarmTests: XCTestCase {
         XCTAssertNil(alert(69.96, mgDl: false))
     }
 
-    func testWatchAlarmSoundFollowsThePhoneAlarmType() {
-        typealias Sound = DirectWatchAlarmSound
-        XCTAssertEqual(Sound.watchFile(phoneFile: "Emergency_Alarm.caf", alert: .low), "Emergency_Alarm.caf", "a bundled sound is used as is")
-        XCTAssertEqual(Sound.watchFile(phoneFile: nil, alert: .low), "xdripalert.aif", "iOS default on the phone: the xDrip alarm")
-        XCTAssertNil(Sound.watchFile(phoneFile: "", alert: .urgentLow), "no phone sound: the Watch default, never silent")
-        XCTAssertEqual(Sound.watchFile(phoneFile: "Tornado_Siren.caf", alert: .high), "Emergency_Alarm.caf")
-        XCTAssertEqual(Sound.watchFile(phoneFile: "Siri_Urgent_Low_Glucose.caf", alert: .urgentLow), "Siri_Alert_Urgent_Low_Glucose.caf")
-        XCTAssertEqual(Sound.watchFile(phoneFile: "Chimes_Glassy.caf", alert: .low), "shortlow1.caf")
-        XCTAssertEqual(Sound.watchFile(phoneFile: "Chimes_Glassy.caf", alert: .urgentHigh), "Alarm_Buzzer.caf")
-        for alert in DirectWatchAlertPolicy.GlucoseAlert.allCases {
-            for file in ConstantsSounds.allSoundsBySoundNameAndFileName().fileNames {
-                if let mapped = Sound.watchFile(phoneFile: file, alert: alert) {
-                    XCTAssertTrue(Sound.bundledFiles.contains(mapped), "\(file) maps to a file the Watch app carries")
-                }
-            }
-        }
-        // Every bundled file exists in the app bundle the tests run in (the same source files).
-        for file in Sound.bundledFiles {
-            XCTAssertNotNil(Bundle.main.url(forResource: file, withExtension: nil), file)
-        }
-        XCTAssertEqual(AlertManager.soundFileName(forAlertTypeSoundName: nil), nil)
-        XCTAssertEqual(AlertManager.soundFileName(forAlertTypeSoundName: ""), "")
-        XCTAssertEqual(AlertManager.soundFileName(forAlertTypeSoundName: "Emergency Alarm"), "Emergency_Alarm.caf")
-        XCTAssertEqual(AlertManager.soundFileName(forAlertTypeSoundName: "no such sound"), "xdripalert.aif")
-    }
-
     func testOlderPhoneEnabledFlagsAreDiscardedButTheNewFieldRoundTrips() throws {
         let entry = DirectWatchAlertEntry(startMinute: 60, threshold: 70, phoneEnabled: false)
         XCTAssertEqual(try JSONDecoder().decode(DirectWatchAlertEntry.self, from: JSONEncoder().encode(entry)), entry)

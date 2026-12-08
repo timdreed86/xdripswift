@@ -102,9 +102,6 @@ struct DirectWatchAlertEntry: Codable, Equatable {
     /// raises the phone's glucose alarms. A distinct key, so the "enabled" flags that older phone
     /// builds sent are still discarded and cannot drive Traditional Watch alerts.
     var phoneEnabled: Bool? = nil
-    /// The phone alarm type's sound file for this period ("" = no sound, nil = iOS default), so the
-    /// Watch can play the same or a similar bundled alarm sound.
-    var phoneSound: String? = nil
 
     var isValid: Bool { (0..<1440).contains(startMinute) && threshold.isFinite && threshold > 0 }
 
@@ -313,46 +310,6 @@ enum SplitWatchAlarmPolicy {
     }
 }
 
-/// Alarm sounds on the Watch. Bundling all 94 MB of phone sounds into the Watch app is too big, so
-/// the Watch app carries a loud subset (about 9 MB, every file under 30 seconds) and maps any other
-/// phone sound to the closest one. watchOS still applies the Watch's Silent Mode to every sound.
-enum DirectWatchAlarmSound {
-    /// The files in the xDrip Watch App target's resources (project.pbxproj).
-    static let bundledFiles: Set<String> = [
-        "xdripalert.aif", "Emergency_Alarm.caf", "Alarm_Buzzer.caf", "Burglar_Alarm_Siren_1.caf",
-        "Sci-Fi_Alarm_Loop_1.caf", "Pager_Beeps.caf", "shortlow1.caf", "shorthigh1.caf",
-        "Siri_Alert_Urgent_Low_Glucose.caf", "Siri_Alert_Low_Glucose.caf",
-        "Siri_Alert_High_Glucose.caf", "Siri_Alert_Urgent_High_Glucose.caf"
-    ]
-
-    /// The bundled file to play for an alarm whose phone alarm type uses phoneFile.
-    /// - nil (iOS default on the phone): the xDrip alarm, as the phone plays with Override Mute.
-    /// - "" (no sound on the phone): nil, the Watch default sound; a Watch alarm is never silent.
-    /// - a bundled file: itself; a siren/alarm-like file: Emergency Alarm; a spoken Siri alert: the
-    ///   spoken alert for this kind; anything else: the loud default for this kind.
-    static func watchFile(phoneFile: String?, alert: DirectWatchAlertPolicy.GlucoseAlert) -> String? {
-        guard let phoneFile else { return "xdripalert.aif" }
-        guard !phoneFile.isEmpty else { return nil }
-        if bundledFiles.contains(phoneFile) { return phoneFile }
-        let name = phoneFile.lowercased()
-        if name.hasPrefix("siri_") {
-            switch alert {
-            case .urgentLow: return "Siri_Alert_Urgent_Low_Glucose.caf"
-            case .low: return "Siri_Alert_Low_Glucose.caf"
-            case .high: return "Siri_Alert_High_Glucose.caf"
-            case .urgentHigh: return "Siri_Alert_Urgent_High_Glucose.caf"
-            }
-        }
-        if ["siren", "alarm", "emergency", "wake", "buzzer"].contains(where: name.contains) { return "Emergency_Alarm.caf" }
-        switch alert {
-        case .urgentLow: return "Emergency_Alarm.caf"
-        case .low: return "shortlow1.caf"
-        case .high: return "shorthigh1.caf"
-        case .urgentHigh: return "Alarm_Buzzer.caf"
-        }
-    }
-}
-
 /// Settings > Alarm Types "Test on Watch": what happened to the live test message.
 enum SplitWatchTestResult: Equatable {
     /// The Watch replied that it posted the test notification.
@@ -381,8 +338,6 @@ struct DirectWatchSplitAlarm: Codable, Equatable {
     let raisedAt: Date
     /// The phone's reading for this alarm. Optional for older payloads and tests.
     var readingAt: Date? = nil
-    /// The phone alarm type's sound file (see DirectWatchAlarmSound). Missing means the Watch's own choice.
-    var phoneSound: String? = nil
 
     /// Test alarms from Settings > Alarm Types carry this ID prefix. Both devices ignore responses
     /// to them: no snooze, no escalation.
