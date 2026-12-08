@@ -26,7 +26,9 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
         .nightscoutUrl, .nightscoutPort, .nightscoutAPIKey, .nightscoutToken, .nightscoutUseSchedule, .nightscoutSchedule,
         .nightscoutEnabled, .masterUploadDataToNightscout,
         .uploadReadingstoDexcomShare, .dexcomShareAccountName, .dexcomSharePassword, .dexcomShareUploadSerialNumber,
-        .useUSDexcomShareurl, .dexcomShareUploadUseSchedule, .dexcomShareUploadSchedule, .isMaster
+        .useUSDexcomShareurl, .dexcomShareUploadUseSchedule, .dexcomShareUploadSchedule, .isMaster,
+        // Split Watch notifications travel in the configuration, so a sleeping Watch app has them.
+        .watchAlarmMode, .splitWatchAlarmEscalationMinutes
     ]
     private var directWatchConfigurationSendScheduled = false
     private var directWatchConfigurationHasPublished = false
@@ -127,7 +129,8 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
         directWatchObservers.append(NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { [weak self] notification in
             let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey]
             let objects = keys.flatMap { notification.userInfo?[$0] as? Set<NSManagedObject> ?? [] }
-            guard objects.contains(where: { $0 is AlertEntry }) else { return }
+            // Alarm types too: Split mode sends each period's enabled flag.
+            guard objects.contains(where: { $0 is AlertEntry || $0 is AlertType }) else { return }
             DispatchQueue.main.async { self?.sendDirectWatchConfiguration() }
         })
         processWatchUpdate(updateTypes: [.status, .bgReadings], forceComplicationUpdate: false)
@@ -237,13 +240,16 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             let types = AlertTypesAccessor(coreDataManager: coreDataManager)
             func schedule(_ kind: AlertKind) -> [DirectWatchAlertEntry] {
                 entries.getAllEntries(forAlertKind: kind, alertTypesAccessor: types).map {
-                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value))
+                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value), phoneEnabled: $0.alertType.enabled,
+                                          phoneSound: AlertManager.soundFileName(forAlertTypeSoundName: $0.alertType.soundname))
                 }
             }
             current.urgentLowSchedule = schedule(.verylow)
             current.lowSchedule = schedule(.low)
             current.highSchedule = schedule(.high)
             current.urgentHighSchedule = schedule(.veryhigh)
+            current.alarmMode = UserDefaults.standard.watchAlarmMode.rawValue
+            current.splitEscalationMinutes = UserDefaults.standard.splitWatchAlarmEscalationMinutes
             if unavailableReason == nil && current != configuration {
                 DirectWatchSettings.save(current)
                 return
@@ -327,8 +333,21 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
                 DirectWatchSettings.receiveCollectionControl(control)
             }
             if let event = DirectWatchConnectionEvent.decode(payload) { DirectWatchSettings.recordConnection(event) }
+            if let status = DirectWatchAlarmStatus.decode(payload) {
+                if status != DirectWatchSettings.alarmStatus() {
+                    trace("Split Watch alarm status: notificationsAllowed=%{public}@ (%{public}@), splitMode=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, status.notificationsAllowed.description, status.authorization, status.splitMode.description)
+                }
+                DirectWatchSettings.recordAlarmStatus(status)
+            }
+            if let raised = DirectWatchSplitAlarmRaised.decode(payload) {
+                // Raising is not the user noticing: this never ends the phone's wait.
+                trace("Split Watch alarm raised on the Watch: %{public}@ at %{public}@ for reading %{public}@ (%{public}@ mg/dL)", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, raised.alert.rawValue, raised.raisedAt.ISO8601Format(), raised.readingAt?.ISO8601Format() ?? "none", raised.mgDl.map { String(format: "%.0f", $0) } ?? "?")
+                DirectWatchSettings.recordRaisedAlarm(raised)
+                DirectWatchSettings.recordContact()
+            }
             if let ack = DirectWatchSplitAlarmAck.decode(payload) {
-                trace("Split Watch alarm response received: %{public}@, snoozed=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, ack.alert.rawValue, ack.snoozed.description)
+                trace("Split Watch alarm response received: %{public}@, snoozed=%{public}@, respondedAt=%{public}@, reading=%{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, ack.alert.rawValue, ack.snoozed.description, ack.at.ISO8601Format(), ack.readingAt?.ISO8601Format() ?? "none")
+                DirectWatchSettings.recordContact()
                 self.splitWatchAlarmAckReceived?(ack)
             }
             if let status = payload["directWatchStatus"] as? String {
@@ -376,7 +395,8 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
                 case UserDefaults.Key.nightscoutUrl, .nightscoutPort, .nightscoutAPIKey, .nightscoutToken,
                      .nightscoutUseSchedule, .nightscoutSchedule, .nightscoutEnabled, .masterUploadDataToNightscout, .uploadReadingstoDexcomShare,
                      .dexcomShareAccountName, .dexcomSharePassword, .dexcomShareUploadSerialNumber,
-                     .useUSDexcomShareurl, .dexcomShareUploadUseSchedule, .dexcomShareUploadSchedule, .isMaster:
+                     .useUSDexcomShareurl, .dexcomShareUploadUseSchedule, .dexcomShareUploadSchedule, .isMaster,
+                     .watchAlarmMode, .splitWatchAlarmEscalationMinutes:
                     DispatchQueue.main.async { [weak self] in
                         DirectWatchSettings.advanceRevision()
                         self?.sendDirectWatchConfiguration()
@@ -695,31 +715,41 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - Public functions
 
-    /// Phone-side view of the Watch link for Split Watch notifications: reachable now, the last live
-    /// exchange, and the newest Watch-collected reading the phone has accepted.
+    /// Phone-side view of the Watch for Split Watch notifications: whether it can sound alarms (from
+    /// what it last reported, live or queued) and whether a live copy can be sent now.
     var splitWatchLink: SplitWatchAlarmCoordinator.WatchLink {
         let ready = session.activationState == .activated && session.isPaired && session.isWatchAppInstalled
-        guard ready, DirectWatchSettings.configuration != nil else { return .disconnected }
-        return SplitWatchAlarmCoordinator.WatchLink(
-            reachableNow: session.isReachable,
-            lastContact: UserDefaults.standard.object(forKey: DirectWatchSettings.lastContactDateKey) as? Date,
-            lastReading: UserDefaults.standard.object(forKey: DirectWatchSettings.lastCollectedDateKey) as? Date)
+        return SplitWatchAlarmCoordinator.WatchLink(reachableNow: ready && session.isReachable,
+                                                    capability: DirectWatchSettings.splitWatchCapability(sessionReady: ready))
     }
 
-    /// Live only: a queued transfer could arrive long after the alarm. The completion is true only
-    /// when the Watch replies that it posted this alarm's notification.
-    func sendSplitWatchAlarm(_ alarm: DirectWatchSplitAlarm, completion: @escaping (Bool) -> Void) {
-        guard session.activationState == .activated, session.isReachable else {
-            completion(false)
-            return
+    /// Live only. Reports what happened: the Watch's reply (posted, or refused with its reason), the
+    /// WCSession reason it could not be sent, or the send error. Each result is traced.
+    func sendSplitWatchAlarm(_ alarm: DirectWatchSplitAlarm, completion: @escaping (SplitWatchTestResult) -> Void) {
+        let finish: (SplitWatchTestResult) -> Void = { [log = self.log] result in
+            trace("Split Watch alarm %{public}@ (%{public}@): %{public}@", log: log, category: ConstantsLog.categoryWatchManager, type: .info, alarm.isTest ? "test" : alarm.alert.rawValue, alarm.id, String(describing: result))
+            completion(result)
         }
-        session.sendMessage(alarm.payload, replyHandler: { reply in
-            completion(reply[DirectWatchSplitAlarm.deliveredKey] as? String == alarm.id)
-        }, errorHandler: { [weak self] error in
-            if let self {
-                trace("Split Watch alarm not delivered: %{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .error, error.localizedDescription)
+        let reason: String? = {
+            switch session.activationState {
+            case .activated: break
+            case .inactive: return "WCSession inactive"
+            default: return "WCSession not activated"
             }
-            completion(false)
+            if !session.isPaired { return "no paired Watch" }
+            if !session.isWatchAppInstalled { return "xDrip is not installed on the Watch" }
+            if !session.isReachable { return "WCSession isReachable=false: the xDrip Watch app is not running in the foreground" }
+            return nil
+        }()
+        if let reason { return finish(.notReachable(reason: reason)) }
+        session.sendMessage(alarm.payload, replyHandler: { reply in
+            if reply[DirectWatchSplitAlarm.deliveredKey] as? String == alarm.id {
+                finish(.delivered)
+            } else {
+                finish(.refused(reason: reply[DirectWatchSplitAlarm.refusedKey] as? String ?? "the Watch did not confirm (older Watch build?)"))
+            }
+        }, errorHandler: { error in
+            finish(.failed(reason: error.localizedDescription))
         })
     }
 

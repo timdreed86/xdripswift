@@ -69,7 +69,8 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
         case .sensorHealth:
             return Texts_SettingsView.sensorHealthNotificationsFooter
         case .watchNotifications:
-            return Texts_SettingsView.watchNotificationsFooter
+            guard UserDefaults.standard.watchAlarmMode == .split else { return Texts_SettingsView.watchNotificationsFooter }
+            return Texts_SettingsView.watchNotificationsFooter + "\n\n" + Self.splitWatchStatusText()
         case .volumeTests:
             return nil
         }
@@ -303,6 +304,29 @@ struct SettingsViewAlertSettingsViewModel:SettingsViewModelProtocol {
         default:
             return nil
         }
+    }
+
+    /// What the Watch last reported, so a Watch that can never alarm (notifications off) is visible here.
+    static func splitWatchStatusText(now: Date = .now) -> String {
+        let status: String
+        switch DirectWatchSettings.splitWatchCapability(sessionReady: true, now: now) {
+        case .able:
+            status = Texts_SettingsView.splitWatchStatusAble
+        case .notConfigured:
+            status = Texts_SettingsView.splitWatchStatusNotConfigured
+        case .noStatus:
+            status = Texts_SettingsView.splitWatchStatusNoStatus
+        case .notificationsOff(let authorization):
+            status = String(format: Texts_SettingsView.splitWatchStatusNotificationsOff, authorization)
+        case .splitNotConfirmed:
+            status = Texts_SettingsView.splitWatchStatusSplitNotConfirmed
+        case .notCollecting(let lastHeard):
+            status = String(format: Texts_SettingsView.splitWatchStatusNotCollecting,
+                            lastHeard.map { "\(Int(now.timeIntervalSince($0) / 60)) \(Texts_Common.minutes)" } ?? "-")
+        }
+        guard let raised = DirectWatchSettings.lastRaisedAlarm() else { return status }
+        return status + " " + String(format: Texts_SettingsView.splitWatchLastRaised, raised.alert.rawValue,
+                                     raised.raisedAt.formatted(date: .omitted, time: .shortened))
     }
 
     private static func minutesText(_ minutes: Int) -> String {

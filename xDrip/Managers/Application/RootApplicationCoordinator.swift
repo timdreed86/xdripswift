@@ -1021,12 +1021,13 @@ import AppIntents
             self?.importDirectWatchReadings(readings) ?? []
         }
 
-        // Split Watch notifications: AlertManager decides, the Watch manager carries alarms and replies.
+        // Split Watch notifications: the Watch raises glucose alarms itself; AlertManager decides when
+        // the phone waits for a Watch response, and the Watch manager carries status and responses.
         let splitWatchAlarms = SplitWatchAlarmCoordinator()
         let watchManager = self.watchManager
         let alertManager = self.alertManager
         splitWatchAlarms.send = { [weak watchManager] alarm, completion in
-            guard let watchManager else { return completion(false) }
+            guard let watchManager else { return completion(.notReachable(reason: "no Watch connection on this iPhone")) }
             watchManager.sendSplitWatchAlarm(alarm, completion: completion)
         }
         splitWatchAlarms.watchLink = { [weak watchManager] in watchManager?.splitWatchLink ?? .disconnected }

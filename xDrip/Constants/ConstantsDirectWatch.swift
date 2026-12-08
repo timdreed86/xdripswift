@@ -38,6 +38,10 @@ enum ConstantsDirectWatch {
     static let alarmSnoozeActionID = "splitWatchAlarmSnooze"
     static let alarmKindUserInfoKey = "splitWatchAlarmKind"
     static let alarmIDUserInfoKey = "splitWatchAlarmID"
+    /// The reading an alarm was raised for (seconds since 1970), reported back with the user's response.
+    static let alarmReadingUserInfoKey = "splitWatchAlarmReadingAt"
+    /// Reading time of the last glucose alarm posted per kind (dedupe of own and live-copy alarms).
+    static let lastRaisedReadingsKey = "directWatch.lastRaisedAlarmReadings"
     static let alarmSnoozesKey = "directWatch.alarmSnoozes"
     /// A Watch snooze while the phone is away. The phone replaces it with its own snooze period.
     static let localAlarmSnoozeInterval: TimeInterval = 30 * 60

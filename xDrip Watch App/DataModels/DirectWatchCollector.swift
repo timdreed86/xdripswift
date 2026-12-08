@@ -95,6 +95,14 @@ import WatchKit
     /// The phone's glucose snoozes (source of truth), plus snoozes made here while the phone was away.
     private var alarmSnoozes = UserDefaults.standard.data(forKey: ConstantsDirectWatch.alarmSnoozesKey)
         .flatMap { try? JSONDecoder().decode(DirectWatchAlarmSnoozes.self, from: $0) } ?? DirectWatchAlarmSnoozes()
+    /// Reading time of the last glucose alarm posted per kind, so own evaluation and a live copy
+    /// from the phone never post the same alarm twice.
+    private var lastRaisedReadings = UserDefaults.standard.data(forKey: ConstantsDirectWatch.lastRaisedReadingsKey)
+        .flatMap { try? JSONDecoder().decode([DirectWatchAlertPolicy.GlucoseAlert: Date].self, from: $0) } ?? [:]
+    /// Whether this Watch can sound Split alarms, as last reported to the phone. Nil until checked.
+    @Published private(set) var alarmStatus: DirectWatchAlarmStatus?
+    /// Split mode from the phone: the Watch raises the phone's glucose alarms from its own readings.
+    var splitAlarmMode: Bool { configuration?.isSplitAlarmMode == true }
     private static let maximumJournalLines = 3000
     private static let journalFlushDelay: UInt64 = 1_000_000_000
     private var journal: [String] = []
@@ -343,6 +351,7 @@ import WatchKit
         defer {
             start()
             updateMissedReadingNotification()
+            refreshAlarmStatus()
         }
         if let paused = payload["directWatchPhonePaused"] as? Bool, paused != phoneBLECollectionPaused {
             phoneBLECollectionPaused = paused
@@ -459,6 +468,7 @@ import WatchKit
     func foreground() {
         isForeground = true
         log("App active, status=\(status)")
+        refreshAlarmStatus()
         if collectionIsEnabled { start() }
         sync()
     }
@@ -1141,7 +1151,8 @@ import WatchKit
         // Preserve recent contact across a Watch process restart. A delayed transfer cannot
         // update this value, and no explicit disk flush is needed on the live-message path.
         UserDefaults.standard.set(date, forKey: ConstantsDirectWatch.lastPhoneContactKey)
-        clearNotifications(ConstantsDirectWatch.glucoseNotificationIDs)
+        // Traditional: the phone owns alarms while in contact. Split: the Watch's alarms stay until answered.
+        if !splitAlarmMode { clearNotifications(ConstantsDirectWatch.glucoseNotificationIDs) }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: DirectWatchCompatibility.missedReadingNotificationIDs)
         updateMissedReadingNotification()
     }
@@ -1156,6 +1167,7 @@ import WatchKit
             DispatchQueue.main.async {
                 self?.log("Local notifications allowed=\(allowed), error=\(error?.localizedDescription ?? "none")")
                 if allowed { self?.updateMissedReadingNotification() }
+                self?.refreshAlarmStatus()
             }
         }
     }
@@ -1270,28 +1282,39 @@ import WatchKit
         log("Stored Watch reading at \(reading.measuredAt), mg/dL=\(reading.mgDl), pending=\(pendingCount)")
         updateMissedReadingNotification()
         let now = Date()
+        let split = splitAlarmMode
         if DirectWatchAlertPolicy.mayNotify(collecting: collectionIsEnabled && !storageFailed,
-                                            lastPhoneContact: lastPhoneContactAt, now: now), let configuration,
-           let alert = DirectWatchAlertPolicy.glucoseAlert(value: reading.mgDl, measuredAt: reading.measuredAt, now: now,
-                urgent: DirectWatchAlertEntry.current(in: configuration.urgentLowSchedule, at: now),
-                low: DirectWatchAlertEntry.current(in: configuration.lowSchedule, at: now),
-                urgentEnabled: urgentLowNotificationsEnabled, lowEnabled: lowNotificationsEnabled,
-                lastUrgent: lastUrgentLowAlert, lastLow: lastLowAlert,
-                high: DirectWatchAlertEntry.current(in: configuration.highSchedule, at: now),
-                urgentHigh: DirectWatchAlertEntry.current(in: configuration.urgentHighSchedule, at: now),
-                highEnabled: highNotificationsEnabled, urgentHighEnabled: urgentHighNotificationsEnabled,
-                lastHigh: lastHighAlert, lastUrgentHigh: lastUrgentHighAlert,
-                isSnoozed: { [alarmSnoozes] in alarmSnoozes.isSnoozed($0, at: now) }) {
-            let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
-            notify(title: Self.title(for: alert), body: value, identifier: "directWatch.\(alert.rawValue)", alert: alert)
-            UserDefaults.standard.set(now, forKey: Self.lastAlertKey(for: alert))
-            switch alert {
-            case .urgentLow: lastUrgentLowAlert = now
-            case .low: lastLowAlert = now
-            case .high: lastHighAlert = now
-            case .urgentHigh: lastUrgentHighAlert = now
+                                            lastPhoneContact: lastPhoneContactAt, now: now, splitMode: split), let configuration {
+            let urgent = DirectWatchAlertEntry.current(in: configuration.urgentLowSchedule, at: now)
+            let low = DirectWatchAlertEntry.current(in: configuration.lowSchedule, at: now)
+            let high = DirectWatchAlertEntry.current(in: configuration.highSchedule, at: now)
+            let urgentHigh = DirectWatchAlertEntry.current(in: configuration.urgentHighSchedule, at: now)
+            if let alert = DirectWatchAlertPolicy.glucoseAlert(value: reading.mgDl, measuredAt: reading.measuredAt, now: now,
+                    urgent: urgent, low: low,
+                    urgentEnabled: DirectWatchAlertPolicy.alertEnabled(splitMode: split, watchSwitch: urgentLowNotificationsEnabled, entry: urgent),
+                    lowEnabled: DirectWatchAlertPolicy.alertEnabled(splitMode: split, watchSwitch: lowNotificationsEnabled, entry: low),
+                    lastUrgent: lastUrgentLowAlert, lastLow: lastLowAlert,
+                    high: high, urgentHigh: urgentHigh,
+                    highEnabled: DirectWatchAlertPolicy.alertEnabled(splitMode: split, watchSwitch: highNotificationsEnabled, entry: high),
+                    urgentHighEnabled: DirectWatchAlertPolicy.alertEnabled(splitMode: split, watchSwitch: urgentHighNotificationsEnabled, entry: urgentHigh),
+                    lastHigh: lastHighAlert, lastUrgentHigh: lastUrgentHighAlert,
+                    isSnoozed: { [alarmSnoozes] in alarmSnoozes.isSnoozed($0, at: now) },
+                    isMgDl: configuration.isMgDl,
+                    repeatInterval: DirectWatchAlertPolicy.repeatInterval(splitMode: split)),
+               !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) {
+                let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
+                let entry: DirectWatchAlertEntry? = switch alert {
+                case .urgentLow: urgent
+                case .low: low
+                case .high: high
+                case .urgentHigh: urgentHigh
+                }
+                notify(title: Self.title(for: alert), body: value, identifier: "directWatch.\(alert.rawValue)", alert: alert,
+                       readingAt: reading.measuredAt, mgDl: reading.mgDl, phoneSound: entry?.phoneSound)
             }
         }
+        // Keep the phone's view current after a background launch, where foreground() never runs.
+        if alarmStatus == nil || alarmStatus?.splitMode != split { refreshAlarmStatus() }
         sync()
     }
 
@@ -1313,44 +1336,138 @@ import WatchKit
         }
     }
 
-    private func notify(title: String, body: String, identifier: String, alert: DirectWatchAlertPolicy.GlucoseAlert) {
+    /// Posts a glucose alarm: haptic always, sound unless the Watch is in Silent Mode (watchOS does
+    /// not let apps override it). Records it for the repeat interval and dedupe, and in Split mode
+    /// tells the phone it was raised (the phone keeps waiting for a response).
+    private func notify(title: String, body: String, identifier: String, alert: DirectWatchAlertPolicy.GlucoseAlert,
+                        readingAt: Date?, mgDl: Double?, phoneSound: String?, alarmID: String? = nil, completion: ((Error?) -> Void)? = nil) {
+        let now = Date()
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = Self.alarmSound(phoneFile: phoneSound, alert: alert)
         content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
-        content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alert.rawValue]
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
-        log("Local alert queued: \(identifier), \(body)")
+        var userInfo: [String: Any] = [ConstantsDirectWatch.alarmKindUserInfoKey: alert.rawValue]
+        if let alarmID { userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] = alarmID }
+        if let readingAt { userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] = readingAt.timeIntervalSince1970 }
+        content.userInfo = userInfo
+        // Record before posting, so a reading and a live copy arriving together cannot both post.
+        UserDefaults.standard.set(now, forKey: Self.lastAlertKey(for: alert))
+        switch alert {
+        case .urgentLow: lastUrgentLowAlert = now
+        case .low: lastLowAlert = now
+        case .high: lastHighAlert = now
+        case .urgentHigh: lastUrgentHighAlert = now
+        }
+        if let readingAt {
+            lastRaisedReadings[alert] = readingAt
+            UserDefaults.standard.set(try? JSONEncoder().encode(lastRaisedReadings), forKey: ConstantsDirectWatch.lastRaisedReadingsKey)
+        }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.log("Local alert \(identifier) posted=\(error == nil) \(error?.localizedDescription ?? ""), \(body), reading=\(readingAt?.ISO8601Format() ?? "none"), split=\(self.splitAlarmMode)")
+                if error == nil && self.splitAlarmMode {
+                    self.sendToPhone(DirectWatchSplitAlarmRaised(alert: alert, raisedAt: now, readingAt: readingAt, mgDl: mgDl).payload)
+                }
+                completion?(error)
+            }
+        }
+    }
+
+    /// The phone alarm type's sound, or the closest bundled one. Falls back to the default sound
+    /// when the file is not in this build. Silent Mode on the Watch still silences it.
+    private nonisolated static func alarmSound(phoneFile: String?, alert: DirectWatchAlertPolicy.GlucoseAlert) -> UNNotificationSound {
+        guard let file = DirectWatchAlarmSound.watchFile(phoneFile: phoneFile, alert: alert),
+              Bundle.main.url(forResource: file, withExtension: nil) != nil else { return .default }
+        return UNNotificationSound(named: UNNotificationSoundName(file))
+    }
+
+    /// Queued so the phone gets it even while its app is suspended, and live too when reachable.
+    private func sendToPhone(_ payload: [String: Any]) {
+        let session = WCSession.default
+        guard session.activationState == .activated, !payload.isEmpty else { return }
+        session.transferUserInfo(payload)
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: { _ in }, errorHandler: nil)
+        }
+    }
+
+    /// Checks notification permission and reports it, with the Split mode this Watch has, to the
+    /// phone. A Watch that cannot post notifications can never alarm; the phone then sounds every alarm.
+    func refreshAlarmStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized && settings.alertSetting != .disabled
+            let authorization = "authorizationStatus=\(Self.describe(settings.authorizationStatus)), alerts=\(settings.alertSetting == .enabled ? "on" : "off"), sound=\(settings.soundSetting == .enabled ? "on" : "off")"
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let status = DirectWatchAlarmStatus(notificationsAllowed: allowed, authorization: authorization,
+                                                    splitMode: self.splitAlarmMode, at: Date())
+                let changed = status.notificationsAllowed != self.alarmStatus?.notificationsAllowed
+                    || status.authorization != self.alarmStatus?.authorization || status.splitMode != self.alarmStatus?.splitMode
+                self.alarmStatus = status
+                guard changed else { return }
+                self.log("Alarm status: notificationsAllowed=\(allowed), \(authorization), split=\(status.splitMode)")
+                self.sendToPhone(status.payload)
+            }
+        }
+    }
+
+    private nonisolated static func describe(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: "notDetermined"
+        case .denied: "denied"
+        case .authorized: "authorized"
+        case .provisional: "provisional"
+        @unknown default: "unknown(\(status.rawValue))"
+        }
     }
 
     // MARK: - Split Watch alarms
 
-    /// Posts an alarm the phone handed to this Watch. Haptic always, sound unless the Watch is in
-    /// Silent Mode (watchOS does not let apps override it). The completion is true only once the
-    /// notification is accepted while notifications are allowed; false makes the phone sound it.
-    func postSplitAlarm(_ alarm: DirectWatchSplitAlarm, completion: @escaping (Bool) -> Void) {
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { [weak self] settings in
+    /// Posts an alarm the phone sent live (a test, or a copy of a real alarm). The reply tells the
+    /// phone what happened: posted, or refused with the reason (for example notification permission).
+    /// A real alarm already posted for this kind and reading is not posted again.
+    func postSplitAlarm(_ alarm: DirectWatchSplitAlarm, reply: @escaping ([String: Any]) -> Void) {
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let allowed = settings.authorizationStatus == .authorized && settings.alertSetting != .disabled
+            let reason = "notifications for xDrip are not allowed on the Watch (authorizationStatus=\(Self.describe(settings.authorizationStatus)), alerts=\(settings.alertSetting == .enabled ? "on" : "off"))"
             DispatchQueue.main.async {
-                guard let self, allowed else {
-                    self?.log("Split alarm \(alarm.alert.rawValue) refused: Watch notifications are not allowed")
-                    completion(false)
+                guard let self else { return }
+                guard allowed else {
+                    self.log("Split alarm \(alarm.isTest ? "test" : alarm.alert.rawValue) refused: \(reason)")
+                    self.refreshAlarmStatus()
+                    reply([DirectWatchSplitAlarm.refusedKey: reason])
                     return
                 }
-                let content = UNMutableNotificationContent()
-                content.title = alarm.title
-                content.body = alarm.body
-                content.sound = .default
-                content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
-                content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
-                                    ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
-                center.add(UNNotificationRequest(identifier: alarm.notificationIdentifier, content: content, trigger: nil)) { error in
-                    DispatchQueue.main.async {
-                        self.log("Split alarm \(alarm.alert.rawValue) posted=\(error == nil) \(error?.localizedDescription ?? "")")
-                        completion(error == nil)
+                if !alarm.isTest,
+                   DirectWatchAlertPolicy.isDuplicate(alarm.alert, readingAt: alarm.readingAt, lastRaisedReadings: self.lastRaisedReadings) {
+                    self.log("Split alarm \(alarm.alert.rawValue) for reading \(alarm.readingAt?.ISO8601Format() ?? "none") already posted")
+                    reply([DirectWatchSplitAlarm.deliveredKey: alarm.id])
+                    return
+                }
+                if alarm.isTest {
+                    let content = UNMutableNotificationContent()
+                    content.title = alarm.title
+                    content.body = alarm.body
+                    // The same sound a real alarm of this alarm type plays on the Watch.
+                    content.sound = Self.alarmSound(phoneFile: alarm.phoneSound, alert: alarm.alert)
+                    content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
+                    content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
+                                        ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
+                    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: alarm.notificationIdentifier, content: content, trigger: nil)) { error in
+                        DispatchQueue.main.async {
+                            self.log("Split alarm test posted=\(error == nil) \(error?.localizedDescription ?? "")")
+                            reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
+                                  : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
+                        }
                     }
+                    return
+                }
+                self.notify(title: alarm.title, body: alarm.body, identifier: alarm.notificationIdentifier, alert: alarm.alert,
+                            readingAt: alarm.readingAt, mgDl: nil, phoneSound: alarm.phoneSound, alarmID: alarm.id) { error in
+                    reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
+                          : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
                 }
             }
         }
@@ -1369,7 +1486,7 @@ import WatchKit
 
     /// The user opened, dismissed or snoozed a glucose alarm here. Tell the phone so it stops its
     /// escalation and, for a snooze, snoozes the same alarm on the phone.
-    func respondToAlarm(kind: String?, alarmID: String?, snoozed: Bool) {
+    func respondToAlarm(kind: String?, alarmID: String?, readingAt: Date? = nil, snoozed: Bool) {
         guard let kind, let alert = DirectWatchAlertPolicy.GlucoseAlert(rawValue: kind) else { return }
         guard !DirectWatchSplitAlarm.isTestID(alarmID) else {
             // A test from the phone's Alarm Types settings: no local snooze, nothing to tell the phone.
@@ -1382,18 +1499,10 @@ import WatchKit
                                             Date().addingTimeInterval(ConstantsDirectWatch.localAlarmSnoozeInterval))
             saveAlarmSnoozes()
         }
-        let ack = DirectWatchSplitAlarmAck(alarmID: alarmID, alert: alert, snoozed: snoozed, at: Date())
-        log("Alarm response: \(alert.rawValue), snoozed=\(snoozed)")
-        let session = WCSession.default
-        guard session.activationState == .activated else { return }
-        if session.isReachable {
-            session.sendMessage(ack.payload, replyHandler: { _ in }, errorHandler: { _ in
-                // Queue it so the phone still learns about a snooze later.
-                session.transferUserInfo(ack.payload)
-            })
-        } else {
-            session.transferUserInfo(ack.payload)
-        }
+        let ack = DirectWatchSplitAlarmAck(alarmID: alarmID, alert: alert, snoozed: snoozed, at: Date(), readingAt: readingAt)
+        log("Alarm response: \(alert.rawValue), snoozed=\(snoozed), reading=\(readingAt?.ISO8601Format() ?? "none")")
+        // Queued and live: the phone stops waiting as soon as either arrives; duplicates are harmless.
+        sendToPhone(ack.payload)
     }
 
     /// Opening the app answers every glucose alarm still on screen.
@@ -1402,12 +1511,13 @@ import WatchKit
         center.getDeliveredNotifications { notifications in
             let alarms = notifications.filter { $0.request.content.categoryIdentifier == ConstantsDirectWatch.alarmCategoryID }
             let responses = alarms.map { ($0.request.content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String,
-                                          $0.request.content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String) }
+                                          $0.request.content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String,
+                                          ($0.request.content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:))) }
             let identifiers = alarms.map(\.request.identifier)
             DispatchQueue.main.async { [weak self] in
                 guard !responses.isEmpty else { return }
                 center.removeDeliveredNotifications(withIdentifiers: identifiers)
-                responses.forEach { self?.respondToAlarm(kind: $0.0, alarmID: $0.1, snoozed: false) }
+                responses.forEach { self?.respondToAlarm(kind: $0.0, alarmID: $0.1, readingAt: $0.2, snoozed: false) }
             }
         }
     }
@@ -1431,6 +1541,7 @@ import WatchKit
         let session = WCSession.default
         if session.activationState == .activated && session.isReachable {
             session.sendMessage(DirectWatchCompatibility.outgoing(["directWatchStatus": "\(status); pending=\(pendingCount)"].merging(uploadCoordinator.statusPayload, uniquingKeysWith: { _, new in new }).merging(collectionControl?.payload ?? [:], uniquingKeysWith: { _, new in new })
+                .merging(alarmStatus?.payload ?? [:], uniquingKeysWith: { _, new in new })
                 .merging(connectionEventPayload, uniquingKeysWith: { _, new in new })), replyHandler: { [weak self] response in
                 DispatchQueue.main.async {
                     self?.recordLivePhoneContact()
@@ -1503,7 +1614,9 @@ import WatchKit
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard !batch.isEmpty, let data = try? encoder.encode(batch) else { return nil }
-        return (batch.count, ["directWatchReadings": data].merging(connectionEventPayload, uniquingKeysWith: { _, new in new }))
+        // The alarm status rides along, so the phone learns it from queued batches too.
+        return (batch.count, ["directWatchReadings": data].merging(connectionEventPayload, uniquingKeysWith: { _, new in new })
+            .merging(alarmStatus?.payload ?? [:], uniquingKeysWith: { _, new in new }))
     }
 
     private func queuePendingBatch() {

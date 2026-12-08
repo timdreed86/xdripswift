@@ -1033,12 +1033,11 @@ extension WatchStateModel: WCSessionDelegate {
         let message = DirectWatchCompatibility.normalized(message)
         DispatchQueue.main.async {
             if let alarm = DirectWatchSplitAlarm.decode(message) {
-                // A live phone message: the phone owns alarms now, and expects this reply to stay quiet.
+                // A live phone message: a test, or a copy of an alarm the phone raised. The reply says
+                // whether it was posted or why not; real alarms never wait for it.
                 self.lastLivePhoneContactAt = .now
                 self.phoneLinkCheckStartedAt = nil
-                self.directWatchCollector.postSplitAlarm(alarm) { posted in
-                    replyHandler(posted ? [DirectWatchSplitAlarm.deliveredKey: alarm.id] : [:])
-                }
+                self.directWatchCollector.postSplitAlarm(alarm, reply: replyHandler)
                 return
             }
             if message["directWatchRequestLogs"] as? Bool == true,
@@ -1115,9 +1114,10 @@ extension WatchStateModel: UNUserNotificationCenterDelegate {
         }
         let kind = content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String
         let alarmID = content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String
+        let readingAt = (content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:))
         let snoozed = response.actionIdentifier == ConstantsDirectWatch.alarmSnoozeActionID
         DispatchQueue.main.async {
-            self.directWatchCollector.respondToAlarm(kind: kind, alarmID: alarmID, snoozed: snoozed)
+            self.directWatchCollector.respondToAlarm(kind: kind, alarmID: alarmID, readingAt: readingAt, snoozed: snoozed)
             completionHandler()
         }
     }

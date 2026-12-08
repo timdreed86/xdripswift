@@ -670,8 +670,37 @@ class Texts_SettingsView {
     }()
 
     static let watchNotificationsFooter: String = {
-        return NSLocalizedString("settingsviews_watch_notifications_footer", tableName: filename, bundle: Bundle.main, value: "Traditional: the iPhone sounds every alarm, as before. Split: while Direct to Watch is collecting and the Watch is connected, Urgent Low, Low, High and Urgent High alarms go to the Watch instead (vibration always, sound unless the Watch is in Silent Mode). The iPhone sounds the alarm itself straight away if the Watch is not connected or does not confirm the alarm, and after the escalation time if nobody opens, dismisses or snoozes it. A snooze on either device applies to both. Other alarms always use the iPhone.", comment: "footer explaining the Watch Notifications setting")
+        return NSLocalizedString("settingsviews_watch_notifications_footer_v2", tableName: filename, bundle: Bundle.main, value: "Traditional: the iPhone sounds every alarm, as before. Split: while Direct to Watch is collecting, the Watch raises Urgent Low, Low, High and Urgent High itself from its own readings, using the iPhone's alarm settings, even while the Watch app is asleep (vibration always, sound unless the Watch is in Silent Mode). The iPhone waits, and sounds the alarm itself after the escalation time unless you open, dismiss or snooze it on the Watch. The iPhone sounds straight away when the Watch has not sent a reading for 10 minutes or cannot show notifications. A snooze on either device applies to both. Other alarms always use the iPhone.", comment: "footer explaining the Watch Notifications setting")
     }()
+
+    static let splitWatchStatusAble: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_able", tableName: filename, bundle: Bundle.main, value: "Watch: ready, it raises glucose alarms itself.", comment: "Split Watch Notifications status: the Watch can sound alarms")
+    }()
+
+    static let splitWatchStatusNotConfigured: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_not_configured", tableName: filename, bundle: Bundle.main, value: "Watch: Direct to Watch is not set up, so the iPhone sounds every alarm.", comment: "Split Watch Notifications status: Direct to Watch is off")
+    }()
+
+    static let splitWatchStatusNoStatus: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_no_status", tableName: filename, bundle: Bundle.main, value: "Watch: no alarm status received yet. Update and open xDrip on the Watch. Until then the iPhone sounds every alarm.", comment: "Split Watch Notifications status: the Watch has not reported")
+    }()
+
+    static let splitWatchStatusNotificationsOff: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_notifications_off", tableName: filename, bundle: Bundle.main, value: "Watch: notifications for xDrip are NOT allowed on the Watch (%@), so it cannot alarm and the iPhone sounds every alarm. Allow them in the Watch app on iPhone > Notifications > xDrip.", comment: "Split Watch Notifications status: notifications are off on the Watch; %@ is the authorization status")
+    }()
+
+    static let splitWatchStatusSplitNotConfirmed: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_split_not_confirmed", tableName: filename, bundle: Bundle.main, value: "Watch: has not confirmed Split yet (it does after its next reading). Until then the iPhone sounds every alarm.", comment: "Split Watch Notifications status: the Watch has not received Split mode")
+    }()
+
+    static let splitWatchStatusNotCollecting: String = {
+        return NSLocalizedString("settingsviews_split_watch_status_not_collecting", tableName: filename, bundle: Bundle.main, value: "Watch: nothing received for %@, so the iPhone sounds alarms straight away.", comment: "Split Watch Notifications status: no Watch reading or contact for 10 minutes; %@ is the time since")
+    }()
+
+    static let splitWatchLastRaised: String = {
+        return NSLocalizedString("settingsviews_split_watch_last_raised", tableName: filename, bundle: Bundle.main, value: "Last Watch alarm: %@ at %@.", comment: "Split Watch Notifications status: the last alarm the Watch raised and when")
+    }()
+
     
     // MARK: - Section Healthkit
     
