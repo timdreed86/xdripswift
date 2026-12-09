@@ -151,6 +151,8 @@ private struct WatchAGPProfilePoint {
         let kind: String?
         let alarmID: String?
         let readingAt: Date?
+        /// Shared by the first copy and its repeat (WatchAlarmNotifications.Posting.id).
+        var postingID: String? = nil
     }
 
     /// WKWatchConnectivityRefreshBackgroundTask: watchOS woke the app to deliver queued content.
@@ -180,7 +182,8 @@ private struct WatchAGPProfilePoint {
         guard let alarm = foregroundAlarm else { return }
         foregroundAlarm = nil
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [alarm.identifier])
-        directWatchCollector.respondToAlarm(kind: alarm.kind, alarmID: alarm.alarmID, readingAt: alarm.readingAt, snoozed: false)
+        directWatchCollector.respondToAlarm(kind: alarm.kind, alarmID: alarm.alarmID, readingAt: alarm.readingAt,
+                                            postingID: alarm.postingID, snoozed: false)
     }
     @Published var lastComplicationUpdateTimeStamp: Date = .distantPast
 
@@ -1155,8 +1158,14 @@ extension WatchStateModel: UNUserNotificationCenterDelegate {
             let alarm = ForegroundAlarm(identifier: request.identifier, title: content.title, body: content.body,
                                         kind: content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String,
                                         alarmID: content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String,
-                                        readingAt: (content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:)))
-            DispatchQueue.main.async { self.foregroundAlarm = alarm }
+                                        readingAt: (content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:)),
+                                        postingID: content.userInfo[ConstantsDirectWatch.alarmPostingUserInfoKey] as? String)
+            let identifier = request.identifier
+            DispatchQueue.main.async {
+                self.foregroundAlarm = alarm
+                // The repeat copy replaces the first: one notification per alarm stays.
+                self.directWatchCollector.alarmNotificationShown(identifier)
+            }
         }
         completionHandler([.banner, .list, .sound])
     }
@@ -1171,9 +1180,11 @@ extension WatchStateModel: UNUserNotificationCenterDelegate {
         let kind = content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String
         let alarmID = content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String
         let readingAt = (content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:))
+        // A response to either copy answers the alarm and cancels the other (a pending repeat never sounds).
+        let postingID = content.userInfo[ConstantsDirectWatch.alarmPostingUserInfoKey] as? String
         let snoozed = response.actionIdentifier == ConstantsDirectWatch.alarmSnoozeActionID
         DispatchQueue.main.async {
-            self.directWatchCollector.respondToAlarm(kind: kind, alarmID: alarmID, readingAt: readingAt, snoozed: snoozed)
+            self.directWatchCollector.respondToAlarm(kind: kind, alarmID: alarmID, readingAt: readingAt, postingID: postingID, snoozed: snoozed)
             completionHandler()
         }
     }

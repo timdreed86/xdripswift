@@ -40,6 +40,8 @@ enum ConstantsDirectWatch {
     static let alarmIDUserInfoKey = "splitWatchAlarmID"
     /// The reading an alarm was raised for (seconds since 1970), reported back with the user's response.
     static let alarmReadingUserInfoKey = "splitWatchAlarmReadingAt"
+    /// The posting (WatchAlarmNotifications.Posting.id) both copies of one alarm or test share.
+    static let alarmPostingUserInfoKey = "splitWatchAlarmPosting"
     /// Reading time of the last glucose alarm posted per kind (dedupe of own and live-copy alarms).
     static let lastRaisedReadingsKey = "directWatch.lastRaisedAlarmReadings"
     static let alarmSnoozesKey = "directWatch.alarmSnoozes"

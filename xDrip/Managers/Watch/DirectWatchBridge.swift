@@ -442,9 +442,10 @@ struct DirectWatchSplitAlarm: Codable, Equatable {
 
     var isTest: Bool { Self.isTestID(id) }
 
-    /// A test uses its own notification, so it never replaces a real alarm still on the Watch.
-    /// Real alarms share the Watch's own identifier per kind, so a live copy replaces, never doubles.
-    var notificationIdentifier: String { isTest ? "splitWatchAlarm.test" : "directWatch.\(alert.rawValue)" }
+    /// The Watch notification kind: a test has its own, so it never replaces a real alarm still on
+    /// the Watch. Real alarms share the Watch's own kind, so a live copy replaces, never doubles.
+    /// Each posting gets a unique identifier under this kind (WatchAlarmNotifications).
+    var notificationKind: String { isTest ? WatchAlarmNotifications.testKind : WatchAlarmNotifications.kind(for: alert) }
 
     /// A test alarm. alert only fills the required field; the Watch ignores responses to tests.
     static func test(title: String, body: String, at date: Date) -> Self {
@@ -459,6 +460,91 @@ struct DirectWatchSplitAlarm: Codable, Equatable {
     static func decode(_ payload: [String: Any]) -> Self? {
         guard let data = payload[key] as? Data, data.count <= 4096 else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+/// Identifiers for glucose alarm and test notifications on the Watch.
+///
+/// watchOS treats a request whose identifier matches a notification still in Notification Center
+/// as an update: one tap, no banner, no sound. So every posting gets a unique identifier under its
+/// kind ("directWatch.low.<token>.1"), and the older ones of that kind are removed first, which
+/// keeps one per kind in Notification Center and lets the new one alert in full.
+///
+/// Each posting is two copies: the first at once, the repeat `repeatDelay` later (a second tap and
+/// sound; a backgrounded Watch app cannot tap or sound by itself). The repeat replaces the first.
+enum WatchAlarmNotifications {
+    /// Gap between the first copy and its repeat.
+    static let repeatDelay: TimeInterval = 5
+    /// Kind of the tests from the phone's Settings > Alarm Types.
+    static let testKind = "splitWatchAlarm.test"
+    static let firstCopySuffix = "1"
+    static let repeatCopySuffix = "2"
+
+    /// Kind of a real glucose alarm, also the fixed identifier builds before 7.3.0 (7) used.
+    static func kind(for alert: DirectWatchAlertPolicy.GlucoseAlert) -> String { "directWatch.\(alert.rawValue)" }
+
+    /// Every kind a glucose alarm was ever posted under (including the old "splitWatchAlarm.<kind>").
+    static func kinds(for alert: DirectWatchAlertPolicy.GlucoseAlert) -> [String] {
+        [kind(for: alert), "splitWatchAlarm.\(alert.rawValue)"]
+    }
+
+    /// Kinds that keep one notification each in Notification Center.
+    static var allKinds: [String] { DirectWatchAlertPolicy.GlucoseAlert.allCases.map { kind(for: $0) } + [testKind] }
+
+    /// One alarm or test as posted: a first copy and its repeat share the posting id.
+    struct Posting: Equatable {
+        let kind: String
+        /// "<kind>.<token>"; carried in userInfo so a response finds the other copy.
+        let id: String
+        var firstIdentifier: String { "\(id).\(WatchAlarmNotifications.firstCopySuffix)" }
+        var repeatIdentifier: String { "\(id).\(WatchAlarmNotifications.repeatCopySuffix)" }
+        var identifiers: [String] { [firstIdentifier, repeatIdentifier] }
+
+        init(kind: String, token: String = UUID().uuidString) {
+            self.kind = kind
+            id = "\(kind).\(token)"
+        }
+
+        /// The posting a userInfo posting id names. Nil for notifications from older builds.
+        init?(postingID: String?) {
+            guard let postingID, let kind = WatchAlarmNotifications.allKinds.first(where: { postingID.hasPrefix($0 + ".") }),
+                  postingID.count > kind.count + 1 else { return nil }
+            self.kind = kind
+            id = postingID
+        }
+    }
+
+    /// True for the kind's fixed identifier (older builds) and every unique identifier under it.
+    /// "directWatch.low" never matches "directWatch.urgentLow…" or "directWatch.lowX".
+    static func belongs(_ identifier: String, to kind: String) -> Bool {
+        identifier == kind || identifier.hasPrefix(kind + ".")
+    }
+
+    /// Identifiers among `identifiers` that belong to any of `kinds`.
+    static func matching(_ kinds: [String], in identifiers: [String]) -> [String] {
+        identifiers.filter { identifier in kinds.contains { belongs(identifier, to: $0) } }
+    }
+
+    /// Before posting: every delivered or pending notification of the same kind that is not this posting.
+    static func toRemoveBeforePosting(_ posting: Posting, delivered: [String], pending: [String]) -> (delivered: [String], pending: [String]) {
+        let older = { (identifier: String) in belongs(identifier, to: posting.kind) && !belongs(identifier, to: posting.id) }
+        return (delivered.filter(older), pending.filter(older))
+    }
+
+    /// When a copy is shown: the other delivered notifications of its kind (the first copy, when the repeat shows).
+    static func toRemoveWhenShown(_ identifier: String, delivered: [String]) -> [String] {
+        guard let kind = allKinds.first(where: { belongs(identifier, to: $0) }) else { return [] }
+        return delivered.filter { $0 != identifier && belongs($0, to: kind) }
+    }
+
+    /// A tidy pass: per kind, every delivered notification but the newest (the first copy, once its
+    /// repeat has been delivered, and anything an overlapping posting left behind).
+    static func superseded(delivered: [(identifier: String, date: Date)]) -> [String] {
+        allKinds.flatMap { kind -> [String] in
+            let ofKind = delivered.filter { belongs($0.identifier, to: kind) }
+            guard let newest = ofKind.max(by: { ($0.date, $0.identifier) < ($1.date, $1.identifier) }) else { return [] }
+            return ofKind.filter { $0.identifier != newest.identifier }.map(\.identifier)
+        }
     }
 }
 
