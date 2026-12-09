@@ -248,9 +248,9 @@ final class SplitWatchAlarmTests: XCTestCase {
         XCTAssertNil(legacy.phoneEnabled)
     }
 
-    func testOnlyTheFourGlucoseThresholdAlarmsAreRoutable() {
+    func testGlucoseThresholdFastDropFastRiseAndMissedReadingAreRoutable() {
         let routable = AlertKind.allCases.filter { $0.splitWatchAlert != nil }
-        XCTAssertEqual(Set(routable), [.verylow, .low, .high, .veryhigh])
+        XCTAssertEqual(Set(routable), [.verylow, .low, .high, .veryhigh, .fastdrop, .fastrise, .missedreading])
         for kind in routable {
             XCTAssertEqual(kind.splitWatchAlert.flatMap(AlertKind.init(splitWatchAlert:)), kind)
         }
@@ -950,5 +950,408 @@ final class SplitWatchAlarmTests: XCTestCase {
         XCTAssertEqual(Set(Notes.superseded(delivered: [(test.firstIdentifier, t0), (test.repeatIdentifier, t5),
                                                         ("splitWatchAlarm.test", t0)])),
                        [test.firstIdentifier, "splitWatchAlarm.test"])
+    }
+
+    // MARK: - Fast Drop and Fast Rise on the Watch (Split)
+
+    private typealias Alert = DirectWatchAlertPolicy.GlucoseAlert
+    private var allKinds: Set<Alert> { Set(Alert.allCases) }
+
+    private func rateEntry(_ delta: Double, trigger: Double, enabled: Bool = true) -> DirectWatchAlertEntry {
+        DirectWatchAlertEntry(startMinute: 0, threshold: delta, phoneEnabled: enabled, triggerValue: trigger)
+    }
+
+    func testWatchFastDropAndRiseUseThePhoneCondition() {
+        let drop = rateEntry(10, trigger: 120)
+        let rise = rateEntry(10, trigger: 160)
+        func met(_ alert: Alert, _ previous: Double, _ latest: Double, gap: TimeInterval = 300, entry: DirectWatchAlertEntry? = nil, mgDl: Bool = true) -> Bool {
+            DirectWatchAlertPolicy.rateConditionMet(alert, latest: latest, latestAt: now, previous: previous, previousAt: now.addingTimeInterval(-gap),
+                                                    entry: entry ?? (alert == .fastDrop ? drop : rise), isMgDl: mgDl)
+        }
+        XCTAssertTrue(met(.fastDrop, 120, 109), "11 mg/dL down, below 120")
+        XCTAssertFalse(met(.fastDrop, 120, 110), "exactly the value does not trip it (the phone uses >)")
+        XCTAssertFalse(met(.fastDrop, 140, 120), "not below the trigger value")
+        XCTAssertTrue(met(.fastDrop, 120, 109, gap: 309))
+        XCTAssertFalse(met(.fastDrop, 120, 109, gap: 310), "the readings are 5 minutes 10 seconds apart or more")
+        XCTAssertFalse(met(.fastDrop, 109, 120), "a rise is not a drop")
+        XCTAssertTrue(met(.fastRise, 160, 171))
+        XCTAssertFalse(met(.fastRise, 150, 160), "not above the trigger value")
+        XCTAssertFalse(met(.fastRise, 171, 160))
+        XCTAssertFalse(met(.low, 120, 100), "only the two rate alarms")
+        XCTAssertFalse(met(.fastDrop, 120, 100, entry: DirectWatchAlertEntry(startMinute: 0, threshold: 10)), "no trigger value: an older phone schedule")
+        // Rounded as the phone does: 120.4 -> 120 and 110.4 -> 110: exactly 10, not more.
+        XCTAssertFalse(met(.fastDrop, 120.4, 110.4))
+        XCTAssertTrue(met(.fastDrop, 120.6, 110.4), "121 - 110 = 11")
+    }
+
+    func testRateComparisonIsTheNewestReadingAtLeastFourMinutesOlderLikeThePhone() {
+        let readings: [(measuredAt: Date, mgDl: Double)] = [(now.addingTimeInterval(-60), 101), (now.addingTimeInterval(-239), 102),
+                                                            (now.addingTimeInterval(-240), 103), (now.addingTimeInterval(-600), 104)]
+        XCTAssertEqual(DirectWatchAlertPolicy.rateComparisonReading(latestAt: now, readings: readings)?.mgDl, 103)
+        XCTAssertNil(DirectWatchAlertPolicy.rateComparisonReading(latestAt: now, readings: [(now.addingTimeInterval(-100), 100)]))
+        XCTAssertNil(DirectWatchAlertPolicy.rateComparisonReading(latestAt: now, readings: []))
+    }
+
+    /// The phone's own AlertKind.alertNeeded and the Watch's rateConditionMet on the same two readings,
+    /// in mg/dL and mmol/L, over a grid of values, changes, trigger values and reading gaps.
+    func testWatchFastDropAndRiseMatchThePhoneForTheSameReadings() throws {
+        let core = CoreDataManager(inMemoryModelName: ConstantsCoreData.modelName)
+        let context = core.mainManagedObjectContext
+        let oldState = LatestReadingSmoothing.liveState
+        let oldUnit = UserDefaults.standard.bloodGlucoseUnitIsMgDl
+        defer {
+            LatestReadingSmoothing.liveState = oldState
+            UserDefaults.standard.bloodGlucoseUnitIsMgDl = oldUnit
+        }
+        // The Watch has no live smoothing: compare the readings as stored.
+        LatestReadingSmoothing.liveState = nil
+        let alertType = AlertType(enabled: true, name: "Split rate test", overrideMute: false, snooze: false, snoozePeriod: 0,
+                                  vibrate: false, soundName: nil, alertEntries: nil, nsManagedObjectContext: context)
+        func bg(_ value: Double, at date: Date) -> BgReading {
+            let reading = BgReading(timeStamp: date, sensor: nil, calibration: nil, rawData: value, deviceName: nil, nsManagedObjectContext: context)
+            reading.calculatedValue = value
+            return reading
+        }
+        var compared = 0
+        for mgDl in [true, false] {
+            UserDefaults.standard.bloodGlucoseUnitIsMgDl = mgDl
+            for (kind, alert) in [(AlertKind.fastdrop, Alert.fastDrop), (.fastrise, .fastRise)] {
+                for delta in [10, 15] {
+                    for trigger in [120, 160] {
+                        let entry = AlertEntry(isDisabled: false, value: delta, triggerValue: trigger, alertKind: kind, start: 0,
+                                               alertType: alertType, nsManagedObjectContext: context)
+                        let watchEntry = DirectWatchAlertEntry(startMinute: 0, threshold: Double(delta), phoneEnabled: true, triggerValue: Double(trigger))
+                        for previousValue in stride(from: 100.0, through: 180.0, by: 7.3) {
+                            for change in [-16.4, -15.5, -10.6, -10.4, -9.0, 0, 9.0, 10.4, 10.6, 15.5, 16.4] {
+                                for gap in [240.0, 300.0, 309.0, 310.0, 330.0] {
+                                    let latestValue = previousValue + change
+                                    let latest = bg(latestValue, at: now)
+                                    let previous = bg(previousValue, at: now.addingTimeInterval(-gap))
+                                    let phone = kind.alertNeeded(currentAlertEntry: entry, nextAlertEntry: nil, lastBgReading: latest, previous,
+                                                                 lastCalibration: nil, transmitterBatteryInfo: nil).alertNeeded
+                                    let watch = DirectWatchAlertPolicy.rateConditionMet(alert, latest: latestValue, latestAt: now,
+                                                                                        previous: previousValue, previousAt: now.addingTimeInterval(-gap),
+                                                                                        entry: watchEntry, isMgDl: mgDl)
+                                    XCTAssertEqual(watch, phone, "\(kind) mgDl=\(mgDl) delta=\(delta) trigger=\(trigger) \(previousValue)->\(latestValue) gap=\(gap)")
+                                    compared += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(compared, 1000)
+        withExtendedLifetime(core) {}
+    }
+
+    func testSplitAlertFollowsThePhoneOrderOfAlertGroups() {
+        let entries: [Alert: DirectWatchAlertEntry] = [
+            .urgentLow: DirectWatchAlertEntry(startMinute: 0, threshold: 55), .low: DirectWatchAlertEntry(startMinute: 0, threshold: 70),
+            .high: DirectWatchAlertEntry(startMinute: 0, threshold: 180), .urgentHigh: DirectWatchAlertEntry(startMinute: 0, threshold: 250),
+            .fastDrop: rateEntry(10, trigger: 120), .fastRise: rateEntry(10, trigger: 160)
+        ]
+        func alert(_ previous: Double, _ latest: Double, last: [Alert: Date] = [:], snoozed: Set<Alert> = [],
+                   disabled: Set<Alert> = []) -> Alert? {
+            DirectWatchAlertPolicy.splitAlert(value: latest, measuredAt: now, now: now,
+                                              previous: (measuredAt: now.addingTimeInterval(-300), mgDl: previous),
+                                              entries: entries, enabled: { !disabled.contains($0) }, lastRaised: last,
+                                              isSnoozed: { snoozed.contains($0) })
+        }
+        XCTAssertEqual(alert(80, 65), .fastDrop, "Fast Drop is checked before Low")
+        XCTAssertEqual(alert(80, 65, last: [.fastDrop: now.addingTimeInterval(-60)]), .low, "Fast Drop cooling down: the next group")
+        XCTAssertEqual(alert(80, 65, snoozed: [.fastDrop]), .low)
+        XCTAssertEqual(alert(80, 65, disabled: [.fastDrop]), .low)
+        XCTAssertEqual(alert(100, 95), nil)
+        XCTAssertEqual(alert(170, 190), .fastRise, "Fast Rise is checked before High")
+        XCTAssertEqual(alert(170, 190, last: [.fastRise: now.addingTimeInterval(-60)]), .high)
+        XCTAssertEqual(alert(240, 260), .fastRise, "Fast Rise before Urgent High, as on the phone")
+        XCTAssertEqual(alert(255, 260), .urgentHigh)
+        XCTAssertEqual(alert(130, 125), nil, "a 5 mg/dL change trips nothing")
+        XCTAssertEqual(alert(80, 65, last: [.fastDrop: now.addingTimeInterval(-DirectWatchAlertPolicy.splitRepeatInterval)]), .fastDrop,
+                       "repeats on the next reading, like the other Split alarms")
+        XCTAssertNil(DirectWatchAlertPolicy.splitAlert(value: 65, measuredAt: now.addingTimeInterval(-8 * 60), now: now,
+                                                       previous: (measuredAt: now.addingTimeInterval(-13 * 60), mgDl: 80),
+                                                       entries: entries, enabled: { _ in true }, lastRaised: [:]),
+                     "a delayed reading never alarms")
+        XCTAssertEqual(DirectWatchAlertPolicy.splitAlert(value: 65, measuredAt: now, now: now, previous: nil, entries: entries,
+                                                         enabled: { _ in true }, lastRaised: [:]), .low,
+                       "no reading to compare with: no rate alarm, the thresholds still work")
+    }
+
+    func testConfigurationCarriesRateAndMissedReadingSchedulesAndOlderPayloadsStillDecode() throws {
+        var configuration = DirectWatchConfiguration(transmitterID: "8JHN24", slot: 2, isAnubis: true, sensorStartDate: now,
+                                                     isMgDl: true, low: 70, high: 180)
+        configuration.fastDropSchedule = [rateEntry(10, trigger: 120)]
+        configuration.fastRiseSchedule = [rateEntry(12, trigger: 160, enabled: false)]
+        configuration.missedReadingSchedule = [DirectWatchAlertEntry(startMinute: 0, threshold: 30, phoneEnabled: true)]
+        let decoded = try JSONDecoder().decode(DirectWatchConfiguration.self, from: JSONEncoder().encode(configuration))
+        XCTAssertEqual(decoded, configuration)
+        XCTAssertEqual(decoded.fastDropSchedule?.first?.triggerValue, 120)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as? [String: Any])
+        for key in ["fastDropSchedule", "fastRiseSchedule", "missedReadingSchedule"] { legacy.removeValue(forKey: key) }
+        let old = try JSONDecoder().decode(DirectWatchConfiguration.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.fastDropSchedule)
+        XCTAssertNil(old.missedReadingSchedule)
+    }
+
+    func testWatchStatusListsTheKindsItRaisesAndOlderWatchesMeanTheFourThresholds() throws {
+        let older = status()
+        XCTAssertEqual(older.supportedSplitAlerts, Alert.thresholdAlerts)
+        var newer = status()
+        newer.splitAlerts = Alert.allCases.map(\.rawValue) + ["somethingLater"]
+        XCTAssertEqual(newer.supportedSplitAlerts, allKinds, "unknown kinds from a later build are ignored")
+        XCTAssertEqual(try JSONDecoder().decode(DirectWatchAlarmStatus.self, from: JSONEncoder().encode(newer)), newer)
+        XCTAssertFalse(newer.sameReport(as: older), "a Watch update that adds kinds is reported to the phone")
+        XCTAssertEqual(newer.refreshed(batteryState: .unplugged, splitMode: true, at: now).splitAlerts, newer.splitAlerts)
+    }
+
+    func testPhoneOffersFastDropAndRiseOnlyToAWatchThatRaisesThem() throws {
+        let harness = try makeHarness()
+        for alert in [Alert.fastDrop, .fastRise] {
+            XCTAssertFalse(offer(harness, alert: alert) {}, "an older Watch build does not raise \(alert): the phone sounds")
+        }
+        harness.link.link = .init(reachableNow: false, capability: .able, splitAlerts: allKinds)
+        var fired = 0
+        XCTAssertTrue(offer(harness, alert: .fastDrop) { fired += 1 })
+        XCTAssertTrue(harness.center.added.contains { $0.identifier == SplitWatchAlarmCoordinator.backstopIdentifier(for: .fastDrop) })
+        harness.clock.date = harness.clock.date.addingTimeInterval(5 * 60)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "the same escalation as the glucose alarms")
+        XCTAssertFalse(harness.coordinator.offerToWatch(alert: .missedReading, readingAt: reading(harness), title: "", body: "",
+                                                        backstopContent: UNMutableNotificationContent(), firePhone: {}),
+                       "Missed Reading is planned, never offered as an immediate alarm")
+    }
+
+    // MARK: - Missed Reading in Split
+
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    func testWatchMissedReadingIsDueTheAlarmMinutesAfterItsOwnLastReadingAndRepeats() {
+        let schedule = [DirectWatchAlertEntry(startMinute: 0, threshold: 30, phoneEnabled: true)]
+        let times = DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: now, schedule: schedule, snoozedUntil: nil, rearmAt: nil,
+                                                                   now: now, calendar: utc)
+        XCTAssertEqual(times, [now.addingTimeInterval(1800), now.addingTimeInterval(3600), now.addingTimeInterval(5400)])
+        let later = DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: now, schedule: schedule, snoozedUntil: nil, rearmAt: nil,
+                                                                   now: now.addingTimeInterval(1800), calendar: utc)
+        XCTAssertEqual(later.first, now.addingTimeInterval(3600), "a time already past went off: the next repeat, never one in the past")
+        XCTAssertEqual(DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: now, schedule: [DirectWatchAlertEntry(startMinute: 0, threshold: 30, phoneEnabled: false)],
+                                                                      snoozedUntil: nil, rearmAt: nil, now: now, calendar: utc), [], "off on the phone")
+        XCTAssertEqual(DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: now, schedule: nil, snoozedUntil: nil, rearmAt: nil,
+                                                                      now: now, calendar: utc), [], "an older phone build sends no schedule")
+    }
+
+    func testWatchMissedReadingFollowsSnoozeReArmAndThePhonePeriods() {
+        let schedule = [DirectWatchAlertEntry(startMinute: 0, threshold: 30, phoneEnabled: true)]
+        func first(snoozed: Date? = nil, rearm: Date? = nil, schedule: [DirectWatchAlertEntry]) -> Date? {
+            DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: now, schedule: schedule, snoozedUntil: snoozed, rearmAt: rearm,
+                                                           now: now.addingTimeInterval(60), calendar: utc).first
+        }
+        XCTAssertEqual(first(snoozed: now.addingTimeInterval(3600), schedule: schedule), now.addingTimeInterval(3600))
+        XCTAssertEqual(first(rearm: now.addingTimeInterval(2100), schedule: schedule), now.addingTimeInterval(2100))
+        XCTAssertEqual(first(rearm: now.addingTimeInterval(-60), schedule: schedule), now.addingTimeInterval(1800),
+                       "a re-arm from before the last reading belongs to an earlier gap")
+        // now is 13:46 UTC. A period from 14:00 with Missed Reading off: the phone plans nothing for 14:16.
+        let offAt14 = schedule + [DirectWatchAlertEntry(startMinute: 14 * 60, threshold: 30, phoneEnabled: false)]
+        XCTAssertNil(first(schedule: offAt14))
+        // A period from 14:00 with longer minutes: the phone uses them.
+        let longerAt14 = schedule + [DirectWatchAlertEntry(startMinute: 14 * 60, threshold: 45, phoneEnabled: true)]
+        XCTAssertEqual(first(schedule: longerAt14), now.addingTimeInterval(45 * 60))
+        // Off now, on from 14:00 with 10 minutes: due at 14:00 at the earliest.
+        let onFrom14 = [DirectWatchAlertEntry(startMinute: 0, threshold: 10, phoneEnabled: false),
+                        DirectWatchAlertEntry(startMinute: 14 * 60, threshold: 10, phoneEnabled: true)]
+        let fourteen = utc.startOfDay(for: now).addingTimeInterval(14 * 3600)
+        XCTAssertEqual(first(schedule: onFrom14), fourteen)
+    }
+
+    func testMissedReadingResponsesAnswerOnlyFromItsDueTime() {
+        let due = now
+        XCTAssertTrue(Policy.missedReadingResponseAnswers(respondedAt: due, dueAt: due))
+        XCTAssertTrue(Policy.missedReadingResponseAnswers(respondedAt: due.addingTimeInterval(-90), dueAt: due),
+                      "the Watch's last reading can be seconds older than the phone's")
+        XCTAssertFalse(Policy.missedReadingResponseAnswers(respondedAt: due.addingTimeInterval(-5 * 60), dueAt: due),
+                       "a response to the previous Missed Reading of the same gap never answers the next")
+        XCTAssertFalse(Policy.responseAnswers(.missedReading, respondedAt: due.addingTimeInterval(-5 * 60), responseReadingAt: now,
+                                              episodeStart: due, episodeReadingAt: now),
+                       "the same last reading is not enough for Missed Reading")
+        XCTAssertTrue(Policy.responseAnswers(.low, respondedAt: due.addingTimeInterval(-5 * 60), responseReadingAt: now,
+                                             episodeStart: due, episodeReadingAt: now))
+    }
+
+    /// The safety property for Missed Reading: whatever the mode, the Watch's state and its build,
+    /// and at whatever time the phone looks, the phone either schedules its own Missed Reading for the
+    /// due time (as in Traditional mode), or waits for the Watch only while an able Watch raises it,
+    /// and sounds by the escalation time unless the user responded.
+    func testMissedReadingIsNeverSilentOnBothDevices() {
+        let delay: TimeInterval = 5 * 60
+        let due = now.addingTimeInterval(30 * 60)
+        let capabilities: [Policy.WatchCapability] = [.able, .notConfigured, .noStatus, .notificationsOff(authorization: "denied"),
+                                                      .splitNotConfirmed, .notCollecting(lastHeard: nil), .onCharger, .statusStale(at: now)]
+        for mode in WatchAlarmMode.allCases {
+            for raises in [false, true] {
+                for capability in capabilities {
+                    for planAt in [now, due, due.addingTimeInterval(delay - 1), due.addingTimeInterval(delay)] {
+                        let plan = Policy.missedReadingPlan(mode: mode, watchRaisesMissedReading: raises, capability: capability,
+                                                            dueAt: due, delay: delay, now: planAt)
+                        let label = "mode=\(mode) raises=\(raises) capability=\(capability) planAt=\(planAt.timeIntervalSince(now))"
+                        guard case .watchFirst(let escalateAt) = plan else { continue }
+                        XCTAssertTrue(mode == .split && raises && capability == .able, label)
+                        XCTAssertEqual(escalateAt, due.addingTimeInterval(delay), label)
+                        // While waiting: the phone sounds at the escalation time, or at once (never before
+                        // the due time) when the Watch can no longer alarm.
+                        for checkAt in [now, due.addingTimeInterval(-1), due, escalateAt.addingTimeInterval(-1), escalateAt, escalateAt.addingTimeInterval(600)] {
+                            for able in [false, true] {
+                                let phoneAt = Policy.missedReadingPhoneTime(dueAt: due, delay: delay, watchAble: able, answered: false, now: checkAt)
+                                if !able { XCTAssertEqual(phoneAt, max(due, checkAt), label) }
+                                if checkAt >= escalateAt { XCTAssertEqual(phoneAt, checkAt, label) }
+                                if able && checkAt < escalateAt { XCTAssertNil(phoneAt, "the Watch raises it: \(label)") }
+                                XCTAssertNil(Policy.missedReadingPhoneTime(dueAt: due, delay: delay, watchAble: able, answered: true, now: checkAt))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every non-Split, non-able or older-Watch case schedules the phone's own Missed Reading.
+        XCTAssertEqual(Policy.missedReadingPlan(mode: .traditional, watchRaisesMissedReading: true, capability: .able, dueAt: due, delay: delay, now: now), .phoneAtDue)
+        XCTAssertEqual(Policy.missedReadingPlan(mode: .split, watchRaisesMissedReading: false, capability: .able, dueAt: due, delay: delay, now: now), .phoneAtDue)
+        XCTAssertEqual(Policy.missedReadingPlan(mode: .split, watchRaisesMissedReading: true, capability: .notCollecting(lastHeard: now),
+                                                dueAt: due, delay: delay, now: now), .phoneAtDue, "no Watch reading or contact for 10 minutes")
+        XCTAssertEqual(Policy.missedReadingPlan(mode: .split, watchRaisesMissedReading: true, capability: .able, dueAt: due, delay: delay,
+                                                now: due.addingTimeInterval(delay)), .phoneAtDue, "already past its escalation time")
+    }
+
+    private func offerMissed(_ harness: Harness, dueIn: TimeInterval = 30 * 60, fired: @escaping () -> Void) -> Bool {
+        harness.coordinator.offerMissedReadingToWatch(dueAt: harness.clock.date.addingTimeInterval(dueIn), readingAt: reading(harness),
+                                                      backstopContent: UNMutableNotificationContent(), firePhone: fired)
+    }
+
+    private func missedHarness(mode: WatchAlarmMode = .split, capability: Policy.WatchCapability = .able) throws -> Harness {
+        let harness = try makeHarness(mode: mode, capability: capability)
+        harness.link.link = .init(reachableNow: false, capability: capability, splitAlerts: allKinds)
+        return harness
+    }
+
+    func testMissedReadingWithAnAbleWatchWaitsBehindABackstopAfterItsDueTime() throws {
+        let harness = try missedHarness()
+        var fired = 0
+        XCTAssertTrue(offerMissed(harness) { fired += 1 })
+        let backstop = try XCTUnwrap(harness.center.added.first)
+        XCTAssertEqual(backstop.identifier, SplitWatchAlarmCoordinator.backstopIdentifier(for: .missedReading))
+        let trigger = try XCTUnwrap(backstop.trigger as? UNTimeIntervalNotificationTrigger)
+        XCTAssertEqual(trigger.timeInterval, 30 * 60 + 5 * 60 + Policy.backstopGrace, accuracy: 0.5,
+                       "the OS backstop goes off even if iOS suspends or ends the app")
+        XCTAssertTrue(harness.coordinator.isWaiting(.missedReading))
+        harness.clock.date = harness.clock.date.addingTimeInterval(30 * 60)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 0, "due: the Watch raises it, the phone waits")
+        harness.clock.date = harness.clock.date.addingTimeInterval(5 * 60 - 1)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 0)
+        harness.clock.date = harness.clock.date.addingTimeInterval(1)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "nobody answered by the escalation time: the phone sounds")
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "once")
+        XCTAssertFalse(harness.coordinator.isWaiting(.missedReading))
+    }
+
+    func testMissedReadingSoundsOnThePhoneAsTodayWhenTheWatchCannotRaiseIt() throws {
+        for capability: Policy.WatchCapability in [.notCollecting(lastHeard: nil), .notConfigured, .noStatus, .onCharger,
+                                                   .notificationsOff(authorization: "denied"), .splitNotConfirmed, .statusStale(at: now)] {
+            let harness = try missedHarness(capability: capability)
+            XCTAssertFalse(offerMissed(harness) { XCTFail("the caller schedules the phone's own Missed Reading") }, "\(capability)")
+            XCTAssertTrue(harness.center.added.isEmpty, "no backstop and no wait: \(capability)")
+        }
+        let traditional = try missedHarness(mode: .traditional)
+        XCTAssertFalse(offerMissed(traditional) {})
+        let olderWatch = try makeHarness()
+        XCTAssertFalse(offerMissed(olderWatch) {}, "a Watch build that does not list Missed Reading")
+        XCTAssertTrue(olderWatch.center.added.isEmpty)
+    }
+
+    func testWatchThatStopsBeingAbleBeforeTheDueTimeHandsMissedReadingBackToThePhone() throws {
+        let harness = try missedHarness()
+        var fired = 0
+        XCTAssertTrue(offerMissed(harness) { fired += 1 })
+        harness.clock.date = harness.clock.date.addingTimeInterval(11 * 60)
+        harness.link.link = .init(reachableNow: false, capability: .notCollecting(lastHeard: now), splitAlerts: allKinds)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "the phone takes it back at once; AlertManager then schedules it for its due time")
+        XCTAssertTrue(harness.center.removedPending.contains(SplitWatchAlarmCoordinator.backstopIdentifier(for: .missedReading)))
+        XCTAssertFalse(harness.coordinator.isWaiting(.missedReading))
+    }
+
+    func testMissedReadingAnsweredOnTheWatchAfterItsDueTimeEndsTheWait() throws {
+        let harness = try missedHarness()
+        var fired = 0
+        XCTAssertTrue(offerMissed(harness) { fired += 1 })
+        let due = harness.clock.date.addingTimeInterval(30 * 60)
+        XCTAssertFalse(harness.coordinator.userResponded(.missedReading, respondedAt: due.addingTimeInterval(-10 * 60), readingAt: reading(harness)),
+                       "a response from before it was due (an earlier Missed Reading) does not answer it")
+        XCTAssertTrue(harness.coordinator.isWaiting(.missedReading))
+        XCTAssertTrue(harness.coordinator.userResponded(.missedReading, respondedAt: due.addingTimeInterval(30), readingAt: reading(harness)))
+        harness.clock.date = due.addingTimeInterval(3600)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 0)
+        XCTAssertTrue(harness.center.removedPending.contains(SplitWatchAlarmCoordinator.backstopIdentifier(for: .missedReading)))
+    }
+
+    func testNewReadingOrANewPlanEndsTheMissedReadingWaitWithoutSound() throws {
+        let harness = try missedHarness()
+        var fired = 0
+        XCTAssertTrue(offerMissed(harness) { fired += 1 })
+        harness.coordinator.cancelMissedReading()
+        XCTAssertFalse(harness.coordinator.isWaiting(.missedReading))
+        XCTAssertTrue(offerMissed(harness) { fired += 1 })
+        XCTAssertTrue(offerMissed(harness, dueIn: 5 * 60) { fired += 1 }, "a snooze or new reading replaces the plan")
+        harness.clock.date = harness.clock.date.addingTimeInterval(10 * 60)
+        harness.coordinator.escalateOverdue()
+        XCTAssertEqual(fired, 1, "only the newest plan escalates")
+    }
+
+    func testWatchResponseToMissedReadingPlansItAgainInFiveMinutesLikeThePhoneDismiss() throws {
+        let core = CoreDataManager(inMemoryModelName: "xdrip")
+        let manager = AlertManager(coreDataManager: core, soundPlayer: nil, notificationCenter: NotificationCenterSpy())
+        let harness = try missedHarness()
+        manager.splitWatchAlarms = harness.coordinator
+        XCTAssertTrue(offerMissed(harness, dueIn: 0) {})
+        manager.receiveWatchAlarmAck(DirectWatchSplitAlarmAck(alarmID: nil, alert: .missedReading, snoozed: false,
+                                                              at: harness.clock.date.addingTimeInterval(-15 * 60), readingAt: reading(harness)))
+        XCTAssertFalse(manager.getSnoozeParameters(alertKind: .missedreading).getSnoozeValue().isSnoozed, "a stale response changes nothing")
+        manager.receiveWatchAlarmAck(DirectWatchSplitAlarmAck(alarmID: nil, alert: .missedReading, snoozed: false,
+                                                              at: harness.clock.date.addingTimeInterval(20), readingAt: reading(harness)))
+        XCTAssertTrue(manager.getSnoozeParameters(alertKind: .missedreading).getSnoozeValue().isSnoozed)
+        XCTAssertEqual(manager.getSnoozeParameters(alertKind: .missedreading).snoozePeriodInMinutes, 5)
+        withExtendedLifetime(core) {}
+    }
+
+    func testSnoozesGoToTheWatchOnlyForKindsItKnows() throws {
+        let core = CoreDataManager(inMemoryModelName: "xdrip")
+        let manager = AlertManager(coreDataManager: core, soundPlayer: nil, notificationCenter: NotificationCenterSpy())
+        let harness = try makeHarness()
+        manager.splitWatchAlarms = harness.coordinator
+        manager.snooze(alertKind: .fastdrop, snoozePeriodInMinutes: 30, response: nil)
+        manager.snooze(alertKind: .low, snoozePeriodInMinutes: 30, response: nil)
+        XCTAssertNil(manager.watchAlarmSnoozes().until[.fastDrop], "an older Watch build could not decode it")
+        XCTAssertNotNil(manager.watchAlarmSnoozes().until[.low])
+        harness.link.link = .init(reachableNow: false, capability: .able, splitAlerts: allKinds)
+        XCTAssertNotNil(manager.watchAlarmSnoozes().until[.fastDrop])
+        withExtendedLifetime(core) {}
+    }
+
+    func testNewKindsHaveTheirOwnWatchNotificationKinds() {
+        XCTAssertEqual(WatchAlarmNotifications.kind(for: .fastDrop), "directWatch.fastDrop")
+        XCTAssertEqual(WatchAlarmNotifications.kind(for: .missedReading), "directWatch.missedReading")
+        XCTAssertFalse(WatchAlarmNotifications.belongs("directWatch.missed", to: WatchAlarmNotifications.kind(for: .missedReading)),
+                       "the Watch's own Traditional missed-reading notification stays separate")
+        let posting = WatchAlarmNotifications.Posting(kind: WatchAlarmNotifications.kind(for: .missedReading), token: "1000-2800")
+        XCTAssertEqual(WatchAlarmNotifications.Posting(postingID: posting.id), posting)
+        XCTAssertEqual(Alert(rawValue: "missedReading"), .missedReading)
+        XCTAssertEqual(Alert.allCases.prefix(4), [.urgentLow, .low, .high, .urgentHigh], "raw values cross WatchConnectivity: new cases only at the end")
     }
 }

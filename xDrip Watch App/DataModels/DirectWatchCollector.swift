@@ -92,6 +92,9 @@ import WatchKit
     private var lastLowAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastLowAlertKey) as? Date
     private var lastHighAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastHighAlertKey) as? Date
     private var lastUrgentHighAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastUrgentHighAlertKey) as? Date
+    private var lastFastDropAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastFastDropAlertKey) as? Date
+    private var lastFastRiseAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastFastRiseAlertKey) as? Date
+    private var lastMissedReadingAlert = UserDefaults.standard.object(forKey: ConstantsDirectWatch.lastMissedReadingAlertKey) as? Date
     /// The phone's glucose snoozes (source of truth), plus snoozes made here while the phone was away.
     private var alarmSnoozes = UserDefaults.standard.data(forKey: ConstantsDirectWatch.alarmSnoozesKey)
         .flatMap { try? JSONDecoder().decode(DirectWatchAlarmSnoozes.self, from: $0) } ?? DirectWatchAlarmSnoozes()
@@ -1232,9 +1235,12 @@ import WatchKit
 
     /// Use Watch receipt time, never phone sync time. A new session starts its own deadline
     /// even if it has not collected a first reading. Opening a screen cannot restart it.
-    private func updateMissedReadingNotification() {
+    private func updateMissedReadingNotification(clearSplitDelivered: Bool = false) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: DirectWatchCompatibility.missedReadingNotificationIDs)
+        // Split: the phone's Missed Reading alarm instead of this Watch's own "no recent reading".
+        updateSplitMissedReading(clearDelivered: clearSplitDelivered)
+        guard !splitAlarmMode else { return }
         guard missedReadingNotificationsEnabled, collectionIsEnabled, !storageFailed,
               let configuration else { return }
         let collectedAt = readings.first(where: { $0.belongs(to: configuration) })?.collectedAt
@@ -1246,6 +1252,68 @@ import WatchKit
         let deadline = DirectWatchAlertPolicy.missedReadingDeadline(collectedAt: reference, lastPhoneContact: lastPhoneContactAt)
         center.add(UNNotificationRequest(identifier: "directWatch.missed", content: content,
                                         trigger: UNTimeIntervalNotificationTrigger(timeInterval: max(1, deadline.timeIntervalSinceNow), repeats: false)))
+    }
+
+    /// Split: schedules the phone's Missed Reading alarm on this Watch, due the alarm's minutes after
+    /// this Watch's own last reading (DirectWatchAlertPolicy.splitMissedReadingTimes), with its repeats
+    /// scheduled ahead, because a Watch that gets no readings may not be woken. Each posting has a
+    /// unique identifier and its repeat copy 5 s later, as every alarm. Earlier pending ones are
+    /// removed first, then the new ones added, in that order. In Traditional mode, or with Missed
+    /// Reading off on the phone, nothing is scheduled.
+    /// - parameter clearDelivered: also remove a Missed Reading still on screen (a new reading, a snooze).
+    private func updateSplitMissedReading(clearDelivered: Bool = false) {
+        let kind = WatchAlarmNotifications.kind(for: .missedReading)
+        let center = UNUserNotificationCenter.current()
+        var requests: [UNNotificationRequest] = []
+        var description = "none"
+        if splitAlarmMode, collectionIsEnabled, !storageFailed, let configuration,
+           let last = readings.first(where: { $0.belongs(to: configuration) }) {
+            let now = Date()
+            let snoozedUntil = [alarmSnoozes.all, alarmSnoozes.until[.missedReading]].compactMap { $0 }.filter { $0 > now }.max()
+            let rearmAt = UserDefaults.standard.object(forKey: ConstantsDirectWatch.missedReadingRearmKey) as? Date
+            let times = DirectWatchAlertPolicy.splitMissedReadingTimes(lastReadingAt: last.measuredAt, schedule: configuration.missedReadingSchedule,
+                                                                       snoozedUntil: snoozedUntil, rearmAt: rearmAt, now: now)
+            for time in times {
+                let content = UNMutableNotificationContent()
+                content.title = TextsDirectWatch.missedReadingAlarm
+                content.body = String(format: TextsDirectWatch.missedReadingAlarmBody, Int(time.timeIntervalSince(last.measuredAt) / 60))
+                content.sound = .default
+                content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
+                content.threadIdentifier = kind
+                // Unique per reading and time, so a delivered one is never updated silently, and stable,
+                // so scheduling the same time again replaces rather than doubles it.
+                let posting = WatchAlarmNotifications.Posting(kind: kind, token: "\(Int(last.measuredAt.timeIntervalSince1970))-\(Int(time.timeIntervalSince1970))")
+                content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: DirectWatchAlertPolicy.GlucoseAlert.missedReading.rawValue,
+                                    ConstantsDirectWatch.alarmReadingUserInfoKey: last.measuredAt.timeIntervalSince1970,
+                                    ConstantsDirectWatch.alarmPostingUserInfoKey: posting.id]
+                let first = max(1, time.timeIntervalSince(now))
+                requests.append(UNNotificationRequest(identifier: posting.firstIdentifier, content: content,
+                                                      trigger: UNTimeIntervalNotificationTrigger(timeInterval: first, repeats: false)))
+                requests.append(UNNotificationRequest(identifier: posting.repeatIdentifier, content: content,
+                                                      trigger: UNTimeIntervalNotificationTrigger(timeInterval: first + WatchAlarmNotifications.repeatDelay, repeats: false)))
+            }
+            description = times.map { $0.ISO8601Format() }.joined(separator: ", ")
+        }
+        let toAdd = requests
+        center.getPendingNotificationRequests { [weak self] pending in
+            let keep = Set(toAdd.map(\.identifier))
+            let old = WatchAlarmNotifications.matching([kind], in: pending.map(\.identifier)).filter { !keep.contains($0) }
+            if !old.isEmpty { center.removePendingNotificationRequests(withIdentifiers: old) }
+            if clearDelivered {
+                center.getDeliveredNotifications { delivered in
+                    let ids = WatchAlarmNotifications.matching([kind], in: delivered.map(\.request.identifier))
+                    if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+                }
+            }
+            toAdd.forEach { request in
+                center.add(request) { error in
+                    if let error { DispatchQueue.main.async { self?.log("Missed Reading \(request.identifier) not scheduled: \(error.localizedDescription)") } }
+                }
+            }
+            if !old.isEmpty || !toAdd.isEmpty {
+                DispatchQueue.main.async { self?.log("Split Missed Reading scheduled at: \(description)") }
+            }
+        }
     }
 
     /// Commit the sample and pending identity together before publishing glucose or alarms.
@@ -1295,10 +1363,15 @@ import WatchKit
         status = TextsDirectWatch.readingReceived
         removeSupersededAlarmNotifications()
         log("Stored Watch reading at \(reading.measuredAt), mg/dL=\(reading.mgDl), pending=\(pendingCount)")
-        updateMissedReadingNotification()
+        // A new reading ends a missed reading: its re-arm and any Split Missed Reading still on screen go.
+        UserDefaults.standard.removeObject(forKey: ConstantsDirectWatch.missedReadingRearmKey)
+        updateMissedReadingNotification(clearSplitDelivered: splitAlarmMode)
         let now = Date()
         let split = splitAlarmMode
-        if DirectWatchAlertPolicy.mayNotify(collecting: collectionIsEnabled && !storageFailed,
+        if split, DirectWatchAlertPolicy.mayNotify(collecting: collectionIsEnabled && !storageFailed,
+                                                   lastPhoneContact: lastPhoneContactAt, now: now, splitMode: true), let configuration {
+            raiseSplitAlarm(for: reading, configuration: configuration, now: now)
+        } else if DirectWatchAlertPolicy.mayNotify(collecting: collectionIsEnabled && !storageFailed,
                                             lastPhoneContact: lastPhoneContactAt, now: now, splitMode: split), let configuration {
             let urgent = DirectWatchAlertEntry.current(in: configuration.urgentLowSchedule, at: now)
             let low = DirectWatchAlertEntry.current(in: configuration.lowSchedule, at: now)
@@ -1329,12 +1402,59 @@ import WatchKit
         sync()
     }
 
+    /// Split: the phone's alarm for this reading (DirectWatchAlertPolicy.splitAlert), in the phone's
+    /// order: Fast Drop, Urgent Low / Low, Fast Rise, Urgent High / High. Enabled flags, thresholds
+    /// and snoozes all come from the phone. Posted once per reading.
+    private func raiseSplitAlarm(for reading: DirectWatchReading, configuration: DirectWatchConfiguration, now: Date) {
+        typealias Alert = DirectWatchAlertPolicy.GlucoseAlert
+        var entries: [Alert: DirectWatchAlertEntry] = [:]
+        entries[.urgentLow] = DirectWatchAlertEntry.current(in: configuration.urgentLowSchedule, at: now)
+        entries[.low] = DirectWatchAlertEntry.current(in: configuration.lowSchedule, at: now)
+        entries[.high] = DirectWatchAlertEntry.current(in: configuration.highSchedule, at: now)
+        entries[.urgentHigh] = DirectWatchAlertEntry.current(in: configuration.urgentHighSchedule, at: now)
+        entries[.fastDrop] = DirectWatchAlertEntry.current(in: configuration.fastDropSchedule, at: now)
+        entries[.fastRise] = DirectWatchAlertEntry.current(in: configuration.fastRiseSchedule, at: now)
+        var lastRaised: [Alert: Date] = [:]
+        lastRaised[.urgentLow] = lastUrgentLowAlert
+        lastRaised[.low] = lastLowAlert
+        lastRaised[.high] = lastHighAlert
+        lastRaised[.urgentHigh] = lastUrgentHighAlert
+        lastRaised[.fastDrop] = lastFastDropAlert
+        lastRaised[.fastRise] = lastFastRiseAlert
+        let previous = DirectWatchAlertPolicy.rateComparisonReading(
+            latestAt: reading.measuredAt,
+            readings: readings.filter { $0.id != reading.id && $0.belongs(to: configuration) }.map { (measuredAt: $0.measuredAt, mgDl: $0.mgDl) })
+        let enabled: (Alert) -> Bool = { alert in
+            // Fast Drop and Fast Rise need a schedule from the phone; the four thresholds keep their
+            // existing rule (a missing flag from an older phone build means enabled).
+            if (alert == .fastDrop || alert == .fastRise) && entries[alert] == nil { return false }
+            return DirectWatchAlertPolicy.alertEnabled(splitMode: true, watchSwitch: false, entry: entries[alert])
+        }
+        guard let alert = DirectWatchAlertPolicy.splitAlert(value: reading.mgDl, measuredAt: reading.measuredAt, now: now,
+                                                            previous: previous, entries: entries, enabled: enabled,
+                                                            lastRaised: lastRaised,
+                                                            isSnoozed: { [alarmSnoozes] in alarmSnoozes.isSnoozed($0, at: now) },
+                                                            isMgDl: configuration.isMgDl),
+              !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) else { return }
+        let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
+        var body = value
+        if let previous, alert == .fastDrop || alert == .fastRise {
+            let delta = reading.mgDl - previous.mgDl
+            body += configuration.isMgDl ? String(format: " (%+.0f)", delta) : String(format: " (%+.1f)", delta / 18)
+        }
+        notify(title: Self.title(for: alert), body: body, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
+               readingAt: reading.measuredAt, mgDl: reading.mgDl)
+    }
+
     private static func title(for alert: DirectWatchAlertPolicy.GlucoseAlert) -> String {
         switch alert {
         case .urgentLow: TextsDirectWatch.urgentLowGlucose
         case .low: TextsDirectWatch.lowGlucose
         case .high: TextsDirectWatch.highGlucose
         case .urgentHigh: TextsDirectWatch.urgentHighGlucose
+        case .fastDrop: TextsDirectWatch.fastDropGlucose
+        case .fastRise: TextsDirectWatch.fastRiseGlucose
+        case .missedReading: TextsDirectWatch.missedReadingAlarm
         }
     }
 
@@ -1344,6 +1464,9 @@ import WatchKit
         case .low: ConstantsDirectWatch.lastLowAlertKey
         case .high: ConstantsDirectWatch.lastHighAlertKey
         case .urgentHigh: ConstantsDirectWatch.lastUrgentHighAlertKey
+        case .fastDrop: ConstantsDirectWatch.lastFastDropAlertKey
+        case .fastRise: ConstantsDirectWatch.lastFastRiseAlertKey
+        case .missedReading: ConstantsDirectWatch.lastMissedReadingAlertKey
         }
     }
 
@@ -1371,6 +1494,9 @@ import WatchKit
         case .low: lastLowAlert = now
         case .high: lastHighAlert = now
         case .urgentHigh: lastUrgentHighAlert = now
+        case .fastDrop: lastFastDropAlert = now
+        case .fastRise: lastFastRiseAlert = now
+        case .missedReading: lastMissedReadingAlert = now
         }
         if let readingAt {
             lastRaisedReadings[alert] = readingAt
@@ -1468,7 +1594,8 @@ import WatchKit
                 guard let self else { return }
                 let status = DirectWatchAlarmStatus(notificationsAllowed: allowed, authorization: authorization,
                                                     splitMode: self.splitAlarmMode, at: Date(),
-                                                    batteryState: Self.currentBatteryState())
+                                                    batteryState: Self.currentBatteryState(),
+                                                    splitAlerts: DirectWatchAlertPolicy.GlucoseAlert.allCases.map(\.rawValue))
                 let changed = !status.sameReport(as: self.alarmStatus)
                 self.alarmStatus = status
                 guard changed else { return }
@@ -1614,7 +1741,10 @@ import WatchKit
         alarmSnoozes = snoozes
         saveAlarmSnoozes()
         let now = Date()
-        let snoozed = DirectWatchAlertPolicy.GlucoseAlert.allCases.filter { snoozes.isSnoozed($0, at: now) }
+        // Missed Reading is scheduled ahead: reschedule it for the new snooze (in order, not cleared here).
+        let missedSnoozed = snoozes.isSnoozed(.missedReading, at: now)
+        updateSplitMissedReading(clearDelivered: missedSnoozed)
+        let snoozed = DirectWatchAlertPolicy.GlucoseAlert.allCases.filter { $0 != .missedReading && snoozes.isSnoozed($0, at: now) }
         guard !snoozed.isEmpty else { return }
         clearNotifications(snoozed.flatMap { WatchAlarmNotifications.kinds(for: $0) })
     }
@@ -1643,6 +1773,15 @@ import WatchKit
             alarmSnoozes.until[alert] = max(alarmSnoozes.until[alert] ?? .distantPast,
                                             Date().addingTimeInterval(ConstantsDirectWatch.localAlarmSnoozeInterval))
             saveAlarmSnoozes()
+        }
+        if alert == .missedReading {
+            // Opened or dismissed: again in 5 minutes if readings are still missing, as on the phone.
+            // Its repeats scheduled ahead move with it.
+            if !snoozed {
+                UserDefaults.standard.set(Date().addingTimeInterval(DirectWatchAlertPolicy.splitMissedReadingRearmInterval),
+                                          forKey: ConstantsDirectWatch.missedReadingRearmKey)
+            }
+            updateSplitMissedReading()
         }
         let ack = DirectWatchSplitAlarmAck(alarmID: alarmID, alert: alert, snoozed: snoozed, at: Date(), readingAt: readingAt)
         log("Alarm response: \(alert.rawValue), snoozed=\(snoozed), reading=\(readingAt?.ISO8601Format() ?? "none")")

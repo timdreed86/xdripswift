@@ -102,6 +102,9 @@ struct DirectWatchAlertEntry: Codable, Equatable {
     /// raises the phone's glucose alarms. A distinct key, so the "enabled" flags that older phone
     /// builds sent are still discarded and cannot drive Traditional Watch alerts.
     var phoneEnabled: Bool? = nil
+    /// Fast Drop and Fast Rise only: the phone alarm's trigger value in mg/dL (Fast Drop raises only
+    /// below it, Fast Rise only above it). threshold is then the change in mg/dL between two readings.
+    var triggerValue: Double? = nil
 
     var isValid: Bool { (0..<1440).contains(startMinute) && threshold.isFinite && threshold > 0 }
 
@@ -115,7 +118,14 @@ struct DirectWatchAlertEntry: Codable, Equatable {
 
 enum DirectWatchAlertPolicy {
     /// Raw values cross WatchConnectivity. Add cases only at the end of the list.
-    enum GlucoseAlert: String, Codable, CaseIterable { case urgentLow, low, high, urgentHigh }
+    enum GlucoseAlert: String, Codable, CaseIterable {
+        case urgentLow, low, high, urgentHigh, fastDrop, fastRise, missedReading
+
+        /// The four threshold alarms every Split Watch build raises. A Watch raises the others only
+        /// when its alarm status lists them (DirectWatchAlarmStatus.splitAlerts), so the phone never
+        /// waits for an older Watch build that cannot raise them.
+        static let thresholdAlerts: Set<GlucoseAlert> = [.urgentLow, .low, .high, .urgentHigh]
+    }
 
     /// Split mode: the phone re-raises an unanswered glucose alarm on its first reading at least
     /// 5 minutes after the last one (ConstantsAlerts.defaultDelayBetweenAlertsOfSameKindInMinutes).
@@ -191,6 +201,133 @@ enum DirectWatchAlertPolicy {
         return nil
     }
 
+    // MARK: Split: Fast Drop and Fast Rise
+
+    /// The phone compares the latest reading with the newest one at least 4 minutes older
+    /// (BgReadingsAccessor.get2LatestBgReadings(minimumTimeIntervalInMinutes: 4)).
+    static let rateMinimumReadingGap: TimeInterval = 4 * 60
+    /// ... and raises Fast Drop or Fast Rise only when the two are less than 5 minutes 10 seconds
+    /// apart (AlertKind.alertNeeded).
+    static let rateMaximumReadingGap: TimeInterval = 5 * 60 + 10
+
+    /// The reading the phone would compare the latest one with: the newest at least
+    /// rateMinimumReadingGap older. Nil when there is none.
+    static func rateComparisonReading(latestAt: Date, readings: [(measuredAt: Date, mgDl: Double)]) -> (measuredAt: Date, mgDl: Double)? {
+        readings.filter { latestAt.timeIntervalSince($0.measuredAt) >= rateMinimumReadingGap }.max { $0.measuredAt < $1.measuredAt }
+    }
+
+    /// The phone's Fast Drop / Fast Rise condition (AlertKind.alertNeeded), with the same rounding as
+    /// glucoseAlert: the readings at most rateMaximumReadingGap apart, the change between them (rounded
+    /// values) more than the alarm's value, and the latest reading below (drop) or above (rise) the
+    /// alarm's trigger value. All values mg/dL.
+    static func rateConditionMet(_ alert: GlucoseAlert, latest: Double, latestAt: Date, previous: Double, previousAt: Date,
+                                 entry: DirectWatchAlertEntry?, isMgDl: Bool) -> Bool {
+        guard alert == .fastDrop || alert == .fastRise, let entry, let trigger = entry.triggerValue, trigger.isFinite, trigger > 0,
+              latest.isFinite, latest > 0, previous.isFinite, previous > 0,
+              latestAt.timeIntervalSince(previousAt) < rateMaximumReadingGap else { return false }
+        func rounded(_ x: Double) -> Double {
+            let multiplier: Double = isMgDl ? 1 : 10
+            return (x * multiplier).rounded() / multiplier
+        }
+        if alert == .fastDrop {
+            return rounded(previous) - rounded(latest) > rounded(entry.threshold) && rounded(latest) < rounded(trigger)
+        }
+        return rounded(latest) - rounded(previous) > rounded(entry.threshold) && rounded(latest) > rounded(trigger)
+    }
+
+    /// Split: the one alarm the Watch raises for a reading, in the phone's order of alert groups
+    /// (AlertManager.checkAlerts): Fast Drop, then Urgent Low / Low, then Fast Rise, then Urgent High /
+    /// High. A group whose alarm is cooling down or snoozed lets the next group be checked, as on the
+    /// phone. Thresholds, rounding and cool-down as glucoseAlert.
+    static func splitAlert(value: Double, measuredAt: Date, now: Date,
+                           previous: (measuredAt: Date, mgDl: Double)?,
+                           entries: [GlucoseAlert: DirectWatchAlertEntry],
+                           enabled: (GlucoseAlert) -> Bool,
+                           lastRaised: [GlucoseAlert: Date],
+                           isSnoozed: (GlucoseAlert) -> Bool = { _ in false },
+                           isMgDl: Bool = true,
+                           repeatInterval: TimeInterval = splitRepeatInterval) -> GlucoseAlert? {
+        let age = now.timeIntervalSince(measuredAt)
+        guard value.isFinite, value > 0, age >= -60, age <= ConstantsDirectWatch.readingDelayedAfter else { return nil }
+        func rate(_ alert: GlucoseAlert) -> GlucoseAlert? {
+            guard enabled(alert), let previous,
+                  rateConditionMet(alert, latest: value, latestAt: measuredAt, previous: previous.mgDl, previousAt: previous.measuredAt,
+                                   entry: entries[alert], isMgDl: isMgDl),
+                  lastRaised[alert].map({ now.timeIntervalSince($0) >= repeatInterval }) ?? true,
+                  !isSnoozed(alert) else { return nil }
+            return alert
+        }
+        func group(low: Bool) -> GlucoseAlert? {
+            glucoseAlert(value: value, measuredAt: measuredAt, now: now,
+                         urgent: entries[.urgentLow], low: entries[.low],
+                         urgentEnabled: low && enabled(.urgentLow), lowEnabled: low && enabled(.low),
+                         lastUrgent: lastRaised[.urgentLow], lastLow: lastRaised[.low],
+                         high: entries[.high], urgentHigh: entries[.urgentHigh],
+                         highEnabled: !low && enabled(.high), urgentHighEnabled: !low && enabled(.urgentHigh),
+                         lastHigh: lastRaised[.high], lastUrgentHigh: lastRaised[.urgentHigh],
+                         isSnoozed: isSnoozed, isMgDl: isMgDl, repeatInterval: repeatInterval)
+        }
+        return rate(.fastDrop) ?? group(low: true) ?? rate(.fastRise) ?? group(low: false)
+    }
+
+    // MARK: Split: Missed Reading
+
+    /// How many Missed Reading postings the Watch schedules ahead. A Watch that gets no readings may
+    /// not be woken, so the repeats are scheduled in advance, like the phone's repeating notification.
+    static let splitMissedReadingPostings = 3
+    /// A response on the Watch re-arms Missed Reading this much later, as dismissing the phone's
+    /// Missed Reading notification snoozes it for 5 minutes (AlertManager).
+    static let splitMissedReadingRearmInterval: TimeInterval = SplitWatchAlarmPolicy.missedReadingRearmMinutes * 60
+
+    /// Split: when the Watch raises Missed Reading for its own last reading, mirroring the phone's
+    /// planned Missed Reading notification (AlertKind.alertNeeded .missedreading): due the alarm's
+    /// minutes after the last reading, using the period that applies at the last reading; if the
+    /// period at the due time is a different one, it is skipped when that period is off and uses that
+    /// period's minutes when they are longer. With the period off, the next period decides. Then
+    /// repeating every period, like the phone's repeating notification. A snooze or a re-arm after
+    /// the last reading moves the start. Times already past are not returned: they were posted.
+    /// Empty when Missed Reading is off or the schedule is missing or invalid.
+    static func splitMissedReadingTimes(lastReadingAt: Date, schedule: [DirectWatchAlertEntry]?, snoozedUntil: Date?,
+                                        rearmAt: Date?, now: Date, count: Int = splitMissedReadingPostings,
+                                        calendar: Calendar = .current) -> [Date] {
+        guard let current = DirectWatchAlertEntry.current(in: schedule, at: lastReadingAt, calendar: calendar),
+              let schedule else { return [] }
+        func minutes(_ entry: DirectWatchAlertEntry) -> TimeInterval { entry.threshold * 60 }
+        var period: TimeInterval
+        var due: Date
+        if current.phoneEnabled ?? true {
+            period = minutes(current)
+            due = lastReadingAt.addingTimeInterval(period)
+            if let atDue = DirectWatchAlertEntry.current(in: schedule, at: due, calendar: calendar), atDue.startMinute != current.startMinute {
+                guard atDue.phoneEnabled ?? true else { return [] }
+                if atDue.threshold > current.threshold {
+                    period = minutes(atDue)
+                    due = lastReadingAt.addingTimeInterval(period)
+                }
+            }
+        } else {
+            // The next period, if it has Missed Reading on: due no earlier than that period's start.
+            let sorted = schedule.sorted { $0.startMinute < $1.startMinute }
+            guard let next = sorted.first(where: { $0.startMinute > current.startMinute }) ?? sorted.first,
+                  next.startMinute != current.startMinute, next.phoneEnabled ?? true else { return [] }
+            period = minutes(next)
+            let dayStart = calendar.startOfDay(for: lastReadingAt)
+            var nextStart = dayStart.addingTimeInterval(TimeInterval(next.startMinute * 60))
+            if nextStart <= lastReadingAt { nextStart = calendar.date(byAdding: .day, value: 1, to: nextStart) ?? nextStart.addingTimeInterval(86_400) }
+            due = max(lastReadingAt.addingTimeInterval(period), nextStart)
+        }
+        period = max(60, period)
+        var start = due
+        for date in [snoozedUntil, rearmAt].compactMap({ $0 }) where date > lastReadingAt { start = max(start, date) }
+        // Past times already went off: continue with the next repeat, never one in the past.
+        var first = start
+        if first <= now {
+            let skipped = floor(now.timeIntervalSince(first) / period) + 1
+            first = first.addingTimeInterval(skipped * period)
+        }
+        return (0..<max(0, count)).map { first.addingTimeInterval(TimeInterval($0) * period) }
+    }
+
     /// A pending OS notification cannot run a reachability check at delivery time. Move its
     /// deadline on each live exchange so it can never fire inside the recent-contact window.
     static func missedReadingDeadline(collectedAt: Date, lastPhoneContact: Date?) -> Date {
@@ -222,6 +359,9 @@ enum SplitWatchAlarmPolicy {
     /// The OS-scheduled phone backstop fires this long after the in-app escalation, so a running
     /// app replaces it with the full alarm (Override Mute, repeat) instead of doubling it.
     static let backstopGrace: TimeInterval = 15
+    /// A response to Missed Reading on the Watch plans it again this much later on both devices, as
+    /// dismissing the phone's Missed Reading notification does (AlertManager).
+    static let missedReadingRearmMinutes: Double = 5
     static let escalationDelayOptionsInMinutes = [2, 5, 10, 15]
     static let defaultEscalationDelayInMinutes = 5
 
@@ -296,6 +436,55 @@ enum SplitWatchAlarmPolicy {
         if respondedAt >= episodeStart { return true }
         guard let responseReadingAt, let episodeReadingAt else { return false }
         return responseReadingAt >= episodeReadingAt.addingTimeInterval(-DirectWatchAlertPolicy.sameReadingTolerance)
+    }
+
+    /// Missed Reading repeats for the same last reading, so the reading cannot match a response to its
+    /// episode. A Watch response answers the phone's waiting Missed Reading only when the user
+    /// responded no earlier than sameReadingTolerance before it was due (the Watch's own last reading
+    /// may be a few seconds older than the phone's). A response to an earlier Missed Reading of the
+    /// same gap never answers a later one: the phone then sounds at its escalation time.
+    static func missedReadingResponseAnswers(respondedAt: Date, dueAt: Date) -> Bool {
+        respondedAt >= dueAt.addingTimeInterval(-DirectWatchAlertPolicy.sameReadingTolerance)
+    }
+
+    /// responseAnswers for every kind: Missed Reading by its due time, the others by reading.
+    static func responseAnswers(_ alert: DirectWatchAlertPolicy.GlucoseAlert, respondedAt: Date, responseReadingAt: Date?,
+                                episodeStart: Date, episodeReadingAt: Date?) -> Bool {
+        alert == .missedReading
+            ? missedReadingResponseAnswers(respondedAt: respondedAt, dueAt: episodeStart)
+            : responseAnswers(respondedAt: respondedAt, responseReadingAt: responseReadingAt,
+                              episodeStart: episodeStart, episodeReadingAt: episodeReadingAt)
+    }
+
+    /// What the phone does with its planned Missed Reading notification, due at dueAt.
+    enum MissedReadingPlan: Equatable {
+        /// Schedule the phone's own notification for dueAt exactly as in Traditional mode.
+        case phoneAtDue
+        /// The Watch raises it from its own readings; the phone sounds at dueAt + escalation unless
+        /// a Watch response arrives, or at once when the Watch can no longer alarm.
+        case watchFirst(escalateAt: Date)
+    }
+
+    /// Split Missed Reading ownership. The phone leaves Missed Reading to the Watch only in Split mode,
+    /// with an able Watch whose build raises Missed Reading, and only while the escalation time is
+    /// still ahead. Anything else (including no Watch reading or contact for 10 minutes): the phone
+    /// schedules its own Missed Reading exactly as in Traditional mode. When in doubt, the phone sounds.
+    static func missedReadingPlan(mode: WatchAlarmMode, watchRaisesMissedReading: Bool, capability: WatchCapability,
+                                  dueAt: Date, delay: TimeInterval, now: Date) -> MissedReadingPlan {
+        guard owner(mode: mode, alertIsRoutable: watchRaisesMissedReading, capability: capability) == .watch else { return .phoneAtDue }
+        let escalateAt = dueAt.addingTimeInterval(delay)
+        return escalateAt > now ? .watchFirst(escalateAt: escalateAt) : .phoneAtDue
+    }
+
+    /// When the phone, having left a Missed Reading to the Watch, sounds it after all.
+    /// - returns: the time the phone's own notification should go off: dueAt when the Watch can no
+    ///   longer alarm before the Missed Reading is due (as in Traditional mode), now when it is due or
+    ///   overdue and nobody answered by the escalation time or the Watch can no longer alarm; nil while
+    ///   the phone still waits.
+    static func missedReadingPhoneTime(dueAt: Date, delay: TimeInterval, watchAble: Bool, answered: Bool, now: Date) -> Date? {
+        if answered { return nil }
+        if !watchAble { return max(dueAt, now) }
+        return now >= dueAt.addingTimeInterval(delay) ? now : nil
     }
 
     /// Whole-system view of one glucose alarm condition. phoneEvaluates: the phone has the reading
@@ -605,6 +794,16 @@ struct DirectWatchAlarmStatus: Codable, Equatable {
     let at: Date
     /// WKInterfaceDevice battery state. Nil from older Watch builds.
     var batteryState: DirectWatchBatteryState? = nil
+    /// Raw values of the GlucoseAlert kinds this Watch build raises in Split mode. Nil from older
+    /// Watch builds, which raise only the four threshold alarms.
+    var splitAlerts: [String]? = nil
+
+    /// The alarms the phone may leave to this Watch. Always the four threshold alarms; others only
+    /// when this Watch build lists them.
+    var supportedSplitAlerts: Set<DirectWatchAlertPolicy.GlucoseAlert> {
+        DirectWatchAlertPolicy.GlucoseAlert.thresholdAlerts
+            .union((splitAlerts ?? []).compactMap(DirectWatchAlertPolicy.GlucoseAlert.init(rawValue:)))
+    }
 
     /// Charging or full: the Watch is on its charger, not on a wrist.
     var isOnCharger: Bool { batteryState == .charging || batteryState == .full }
@@ -613,13 +812,13 @@ struct DirectWatchAlarmStatus: Codable, Equatable {
     func sameReport(as other: DirectWatchAlarmStatus?) -> Bool {
         guard let other else { return false }
         return notificationsAllowed == other.notificationsAllowed && authorization == other.authorization
-            && splitMode == other.splitMode && batteryState == other.batteryState
+            && splitMode == other.splitMode && batteryState == other.batteryState && splitAlerts == other.splitAlerts
     }
 
     /// The same report stamped now with the current battery state, for the next message to the phone.
     func refreshed(batteryState: DirectWatchBatteryState?, splitMode: Bool, at date: Date) -> DirectWatchAlarmStatus {
         DirectWatchAlarmStatus(notificationsAllowed: notificationsAllowed, authorization: authorization,
-                               splitMode: splitMode, at: date, batteryState: batteryState)
+                               splitMode: splitMode, at: date, batteryState: batteryState, splitAlerts: splitAlerts)
     }
 
     var payload: [String: Any] {
@@ -756,6 +955,11 @@ struct DirectWatchConfiguration: Codable, Equatable {
     var lowSchedule: [DirectWatchAlertEntry]? = nil
     var highSchedule: [DirectWatchAlertEntry]? = nil
     var urgentHighSchedule: [DirectWatchAlertEntry]? = nil
+    // Split only: the phone's Fast Drop, Fast Rise and Missed Reading alarm schedules. For Missed
+    // Reading the threshold is the alarm's minutes. Missing: the Watch does not raise these.
+    var fastDropSchedule: [DirectWatchAlertEntry]? = nil
+    var fastRiseSchedule: [DirectWatchAlertEntry]? = nil
+    var missedReadingSchedule: [DirectWatchAlertEntry]? = nil
     // The phone's Watch Notifications setting (WatchAlarmMode raw value) and Split escalation
     // minutes. Sent with the configuration so a sleeping Watch app has them when it next collects.
     var alarmMode: Int? = nil

@@ -7,7 +7,7 @@ name: Split watch alarms CI
 on:
   workflow_dispatch:
   push:
-    branches: [split-watch-alarms, alarm-test-buttons, watch-decides-alarms, test-watch-queued, watch-unique-notification-ids]
+    branches: [split-watch-alarms, alarm-test-buttons, watch-decides-alarms, test-watch-queued, watch-unique-notification-ids, split-watch-fast-missed]
 
 concurrency:
   group: split-alarms-ci-${{ github.ref }}

@@ -28,6 +28,11 @@ enum ConstantsDirectWatch {
     static let urgentHighNotificationsKey = "directWatch.urgentHighNotificationsEnabled"
     static let lastHighAlertKey = "directWatch.lastHighAlert"
     static let lastUrgentHighAlertKey = "directWatch.lastUrgentHighAlert"
+    static let lastFastDropAlertKey = "directWatch.lastFastDropAlert"
+    static let lastFastRiseAlertKey = "directWatch.lastFastRiseAlert"
+    static let lastMissedReadingAlertKey = "directWatch.lastMissedReadingAlert"
+    /// Split Missed Reading: after a response on the Watch, it goes off again no earlier than this.
+    static let missedReadingRearmKey = "directWatch.missedReadingRearmAt"
     // Include legacy identifiers when cancelling alerts across an app update.
     static let glucoseNotificationIDs = ["directWatch.glucose", "directWatch.urgentLow", "directWatch.low",
                                          "directWatch.high", "directWatch.urgentHigh", "g6Watch.glucose"]
