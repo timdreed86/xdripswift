@@ -242,13 +242,18 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             let types = AlertTypesAccessor(coreDataManager: coreDataManager)
             func schedule(_ kind: AlertKind) -> [DirectWatchAlertEntry] {
                 entries.getAllEntries(forAlertKind: kind, alertTypesAccessor: types).map {
-                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value), phoneEnabled: $0.alertType.enabled)
+                    DirectWatchAlertEntry(startMinute: Int($0.start), threshold: Double($0.value), phoneEnabled: $0.alertType.enabled,
+                                          triggerValue: kind.needsAlertTriggerValue() ? Double($0.triggerValue) : nil)
                 }
             }
             current.urgentLowSchedule = schedule(.verylow)
             current.lowSchedule = schedule(.low)
             current.highSchedule = schedule(.high)
             current.urgentHighSchedule = schedule(.veryhigh)
+            // Split: the Watch also raises Fast Drop, Fast Rise and Missed Reading with these settings.
+            current.fastDropSchedule = schedule(.fastdrop)
+            current.fastRiseSchedule = schedule(.fastrise)
+            current.missedReadingSchedule = schedule(.missedreading)
             current.alarmMode = UserDefaults.standard.watchAlarmMode.rawValue
             current.splitEscalationMinutes = UserDefaults.standard.splitWatchAlarmEscalationMinutes
             if unavailableReason == nil && current != configuration {
@@ -731,7 +736,9 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     var splitWatchLink: SplitWatchAlarmCoordinator.WatchLink {
         let ready = session.activationState == .activated && session.isPaired && session.isWatchAppInstalled
         return SplitWatchAlarmCoordinator.WatchLink(reachableNow: ready && session.isReachable,
-                                                    capability: DirectWatchSettings.splitWatchCapability(sessionReady: ready))
+                                                    capability: DirectWatchSettings.splitWatchCapability(sessionReady: ready),
+                                                    splitAlerts: DirectWatchSettings.alarmStatus()?.supportedSplitAlerts
+                                                        ?? DirectWatchAlertPolicy.GlucoseAlert.thresholdAlerts)
     }
 
     /// Live only. Reports what happened: the Watch's reply (posted, or refused with its reason), the

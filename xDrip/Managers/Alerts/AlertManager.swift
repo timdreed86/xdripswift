@@ -201,6 +201,11 @@ public class AlertManager: NSObject {
                 removePendingAlertsPreservingPlayback()
                 // A new reading ends a missed reading: stop its in-app sound, if still playing.
                 stopAlarmSound(alertKind: .missedreading)
+                // ... and any Split wait for it, and its escalated copy (the phone's notification is removed above).
+                splitWatchAlarms?.cancelMissedReading()
+                let missedReadingBackstop = SplitWatchAlarmCoordinator.backstopIdentifier(for: .missedReading)
+                uNUserNotificationCenter.removePendingNotificationRequests(withIdentifiers: [missedReadingBackstop])
+                uNUserNotificationCenter.removeDeliveredNotifications(withIdentifiers: [missedReadingBackstop])
 
                 // reading is maxAgeOfLastBgReadingInSeconds seconds old, let's check the alerts
                 // need to call checkAlert
@@ -843,7 +848,13 @@ public class AlertManager: NSObject {
         }
         guard let alertKind = AlertKind(splitWatchAlert: ack.alert) else { return }
         trace("in receiveWatchAlarmAck, Watch %{public}@ alert '%{public}@'", log: log, category: ConstantsLog.categoryAlertManager, type: .info, ack.snoozed ? "snoozed" : "acknowledged", alertKind.descriptionForLogging())
-        splitWatchAlarms?.userResponded(ack.alert, respondedAt: ack.at, readingAt: ack.readingAt)
+        let answered = splitWatchAlarms?.userResponded(ack.alert, respondedAt: ack.at, readingAt: ack.readingAt) ?? false
+        if !ack.snoozed, answered, alertKind == .missedreading {
+            // As dismissing the phone's Missed Reading notification does: plan it again in 5 minutes.
+            // The Watch re-arms its own Missed Reading by the same interval.
+            snooze(alertKind: .missedreading, snoozePeriodInMinutes: Int(SplitWatchAlarmPolicy.missedReadingRearmMinutes), response: nil)
+            return
+        }
         guard ack.snoozed else { return }
         let (currentAlertEntry, _) = alertEntriesAccessor.getCurrentAndNextAlertEntry(forAlertKind: alertKind, forWhen: Date(), alertTypesAccessor: alertTypesAccessor)
         // An offline Watch queues its snooze. Apply only the part that has not expired yet.
@@ -855,10 +866,12 @@ public class AlertManager: NSObject {
     /// Glucose snoozes for the Watch's own phone-away alerts, so a snooze on either device holds on both.
     func watchAlarmSnoozes(now: Date = Date()) -> DirectWatchAlarmSnoozes {
         var snoozes = DirectWatchAlarmSnoozes()
+        // Only kinds this Watch build knows: an older build cannot decode the others.
+        let watchKinds = splitWatchAlarms?.watchLink().splitAlerts ?? DirectWatchAlertPolicy.GlucoseAlert.thresholdAlerts
         for alertKind in AlertKind.allCases {
             // Skip the phone's own 5-minute pause after raising an alarm: it is not a user snooze, and
             // sent to the Watch it could silence the Watch's repeat while the phone waits for a response.
-            guard let alert = alertKind.splitWatchAlert,
+            guard let alert = alertKind.splitWatchAlert, watchKinds.contains(alert),
                   let remainingSeconds = getSnoozeParameters(alertKind: alertKind).getSnoozeValue().remainingSeconds,
                   remainingSeconds > ConstantsAlerts.defaultDelayBetweenAlertsOfSameKindInMinutes * 60 else { continue }
             snoozes.until[alert] = now.addingTimeInterval(TimeInterval(remainingSeconds))
@@ -896,6 +909,46 @@ public class AlertManager: NSObject {
         return backstop
     }
 
+    /// Split: the phone's Missed Reading after it left it to the Watch. Called when nobody answered by
+    /// the escalation time, or when the Watch can no longer alarm (possibly before the reading is due).
+    /// Not yet due: the phone's own notification for the due time, exactly as in Traditional mode.
+    /// Due or overdue: a notification now, the phone's repeating notification after that, and the
+    /// in-app sound when the Alarm Type has Override Mute. A newer reading ends the missed reading.
+    private func missedReadingOnPhone(content: UNMutableNotificationContent, readingAt: Date?, dueAt: Date,
+                                      repeatSeconds: Int) -> () -> Void {
+        { [weak self] in
+            guard let self else { return }
+            if let readingAt,
+               let latest = self.bgReadingsAccessor.getLatestBgReadings(limit: 1, howOld: nil, forSensor: nil, ignoreRawData: true, ignoreCalculatedValue: false).first,
+               latest.timeStamp > readingAt.addingTimeInterval(DirectWatchAlertPolicy.sameReadingTolerance) {
+                trace("split watch alarm: missed reading not sounded on the phone, a newer reading arrived", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info)
+                return
+            }
+            let identifier = AlertKind.missedreading.notificationIdentifier()
+            let remaining = Int(ceil(dueAt.timeIntervalSinceNow))
+            if remaining > 0 {
+                self.addMissedReadingRequest(UNNotificationRequest(identifier: identifier, content: content,
+                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(60, remaining)), repeats: true)))
+                trace("split watch alarm: missed reading scheduled on the phone for its due time, in %{public}@ seconds", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, remaining.description)
+                return
+            }
+            self.addMissedReadingRequest(UNNotificationRequest(identifier: SplitWatchAlarmCoordinator.backstopIdentifier(for: .missedReading),
+                                                               content: content, trigger: nil))
+            self.addMissedReadingRequest(UNNotificationRequest(identifier: identifier, content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(60, repeatSeconds)), repeats: true)))
+            trace("split watch alarm: missed reading sounds on the phone now", log: self.log, category: ConstantsLog.categoryAlertManager, type: .info, troubleshooting: .standard(.alert(kindRawValue: AlertKind.missedreading.rawValue, activity: .raised)))
+            self.soundOverdueMissedReadingIfNeeded()
+        }
+    }
+
+    private func addMissedReadingRequest(_ request: UNNotificationRequest) {
+        uNUserNotificationCenter.add(request) { [log = self.log] error in
+            if let error {
+                trace("Unable to Add Notification Request %{public}@ (%{public}@)", log: log, category: ConstantsLog.categoryAlertManager, type: .error, request.identifier, error.localizedDescription)
+            }
+        }
+    }
+
     // MARK: - Overdue Missed Reading with Override Mute
 
     /// The Missed Reading alarm is a scheduled notification with the sound inside it, so the Silent
@@ -920,6 +973,11 @@ public class AlertManager: NSObject {
     /// - returns: true if the sound was started
     @discardableResult
     func soundOverdueMissedReadingIfNeeded(now: Date = Date()) -> Bool {
+        // Split: this wake may be past a Missed Reading's escalation time, or the Watch may no longer
+        // be able to alarm. Either sounds it on the phone now. While the phone still waits for the
+        // Watch, the Watch raises it and the phone stays quiet.
+        splitWatchAlarms?.escalateOverdue()
+        if splitWatchAlarms?.isWaiting(.missedReading) == true { return false }
         let alertMayFire = UserDefaults.standard.isMaster || UserDefaults.standard.followerBackgroundKeepAliveType != .disabled
         guard alertMayFire else { return false }
         if let snoozeAll = UserDefaults.standard.snoozeAllAlertsUntilDate, snoozeAll > now { return false }
@@ -1091,6 +1149,8 @@ public class AlertManager: NSObject {
         // Remove the previous schedule even if the alert is now disabled or no reading is available.
         uNUserNotificationCenter.removeDeliveredNotifications(withIdentifiers: [AlertKind.missedreading.notificationIdentifier()])
         uNUserNotificationCenter.removePendingNotificationRequests(withIdentifiers: [AlertKind.missedreading.notificationIdentifier()])
+        // Including a Split wait for the Watch; checkAlertAndFire below plans it again if still needed.
+        splitWatchAlarms?.cancelMissedReading()
 
         // Ignore sensor and age so pre-snooze and unsnooze also work while readings are missing.
         let latestBgReadings = bgReadingsAccessor.getLatestBgReadings(limit: 1, howOld: nil, forSensor: nil, ignoreRawData: true, ignoreCalculatedValue: false)
@@ -1467,11 +1527,21 @@ public class AlertManager: NSObject {
 
             // Split Watch notifications: a connected Watch sounds immediate glucose alarms and the
             // phone escalates if nobody answers. Every other case sounds on the phone right now.
+            // Missed Reading (planned, due at missedReadingDueAt) goes the same way while the Watch is able.
+            let missedReadingDueAt = Date().addingTimeInterval(TimeInterval(delayInSecondsToUse))
             if delayInSecondsToUse == 0, let splitWatchAlert = alertKind.splitWatchAlert, let splitWatchAlarms,
                splitWatchAlarms.offerToWatch(alert: splitWatchAlert, readingAt: lastBgReading?.timeStamp, title: content.title, body: content.body,
                                              backstopContent: splitWatchBackstopContent(from: content, soundFileName: soundToSet),
                                              firePhone: soundOnPhone) {
                 trace("in checkAlert, alert '%{public}@' left to the Watch, phone escalates if unanswered (Split Watch notifications)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alertKind.descriptionForLogging())
+            } else if alertKind == .missedreading, delayInSecondsToUse > 0, let splitWatchAlarms,
+                      splitWatchAlarms.offerMissedReadingToWatch(dueAt: missedReadingDueAt,
+                                                                 readingAt: lastBgReading?.timeStamp,
+                                                                 backstopContent: splitWatchBackstopContent(from: content, soundFileName: soundToSet),
+                                                                 firePhone: missedReadingOnPhone(content: content, readingAt: lastBgReading?.timeStamp,
+                                                                                                 dueAt: missedReadingDueAt,
+                                                                                                 repeatSeconds: Int(currentAlertEntry.value) * 60)) {
+                trace("in checkAlert, missed reading left to the Watch, phone escalates if unanswered (Split Watch notifications)", log: log, category: ConstantsLog.categoryAlertManager, type: .info)
             } else {
                 soundOnPhone()
             }

@@ -29,6 +29,9 @@ final class SplitWatchAlarmCoordinator {
         /// WCSession reachability now: only used for the optional live copy of the alarm.
         let reachableNow: Bool
         let capability: SplitWatchAlarmPolicy.WatchCapability
+        /// The kinds the Watch build raises in Split mode (from its alarm status). The phone never
+        /// waits for a kind the Watch does not raise.
+        var splitAlerts: Set<GlucoseAlert> = GlucoseAlert.thresholdAlerts
         static let disconnected = WatchLink(reachableNow: false, capability: .notConfigured)
     }
 
@@ -45,6 +48,8 @@ final class SplitWatchAlarmCoordinator {
         let readingAt: Date?
         var firePhone: () -> Void
         var timer: DispatchWorkItem?
+        /// Missed Reading only: at its due time, check that the Watch can still alarm.
+        var dueCheck: DispatchWorkItem? = nil
     }
 
     /// The latest Watch response per kind, kept so a response that reaches the phone before the
@@ -82,7 +87,9 @@ final class SplitWatchAlarmCoordinator {
         let date = now()
         let link = watchLink()
         let mode = defaults.watchAlarmMode
-        guard SplitWatchAlarmPolicy.owner(mode: mode, alertIsRoutable: true, capability: link.capability) == .watch else {
+        // Missed Reading is planned, not immediate: offerMissedReadingToWatch.
+        let routable = alert != .missedReading && link.splitAlerts.contains(alert)
+        guard SplitWatchAlarmPolicy.owner(mode: mode, alertIsRoutable: routable, capability: link.capability) == .watch else {
             // The phone sounds this alarm itself. Any earlier wait for it is replaced.
             end(alert, fire: false)
             trace("split watch alarm: %{public}@ sounds on the phone now (mode=%{public}@, watch=%{public}@)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue, mode.rawValue.description, String(describing: link.capability))
@@ -101,7 +108,7 @@ final class SplitWatchAlarmCoordinator {
         }
         let isNewEpisode = episodes[alert] == nil
         if isNewEpisode, let response = watchResponses[alert],
-           SplitWatchAlarmPolicy.responseAnswers(respondedAt: response.at, responseReadingAt: response.readingAt,
+           SplitWatchAlarmPolicy.responseAnswers(alert, respondedAt: response.at, responseReadingAt: response.readingAt,
                                                  episodeStart: date, episodeReadingAt: readingAt) {
             lock.unlock()
             trace("split watch alarm: %{public}@ already answered on the Watch for this reading, phone stays quiet", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue)
@@ -135,6 +142,55 @@ final class SplitWatchAlarmCoordinator {
             }
         }
         return true
+    }
+
+    /// Decides who sounds a planned Missed Reading, due at dueAt (the phone's last reading plus the
+    /// alarm's minutes). See SplitWatchAlarmPolicy.missedReadingPlan.
+    /// - returns: false when the phone must schedule its own Missed Reading now, exactly as in
+    ///   Traditional mode. true when the Watch raises it from its own readings: the phone then waits
+    ///   behind an OS backstop at dueAt + escalation, re-checks the Watch at dueAt, and calls firePhone
+    ///   if nobody answered by the escalation time or as soon as the Watch can no longer alarm (also
+    ///   before dueAt). firePhone must then sound at max(dueAt, now). A new plan (a new reading, a
+    ///   snooze, a settings change) replaces the previous one.
+    func offerMissedReadingToWatch(dueAt: Date, readingAt: Date?, backstopContent: UNNotificationContent,
+                                   firePhone: @escaping () -> Void) -> Bool {
+        let alert = GlucoseAlert.missedReading
+        let date = now()
+        let link = watchLink()
+        let mode = defaults.watchAlarmMode
+        let delay = escalationDelay
+        end(alert, fire: false)
+        guard case .watchFirst(let escalateAt) = SplitWatchAlarmPolicy.missedReadingPlan(
+            mode: mode, watchRaisesMissedReading: link.splitAlerts.contains(alert), capability: link.capability,
+            dueAt: dueAt, delay: delay, now: date) else {
+            trace("split watch alarm: missedReading scheduled on the phone as usual (mode=%{public}@, watch=%{public}@, raises missed reading=%{public}@)", log: log, category: ConstantsLog.categoryAlertManager, type: .info, mode.rawValue.description, String(describing: link.capability), link.splitAlerts.contains(alert).description)
+            return false
+        }
+        let timer = DispatchWorkItem { [weak self] in self?.escalateIfStillOpen(alert, start: dueAt) }
+        let dueCheck = DispatchWorkItem { [weak self] in self?.escalateIfWatchCannotAlarm() }
+        lock.lock()
+        episodes[alert] = Episode(start: dueAt, readingAt: readingAt, firePhone: firePhone, timer: timer, dueCheck: dueCheck)
+        lock.unlock()
+        // The OS backstop first, so no later failure in this app can leave both devices silent.
+        scheduleBackstop(alert, content: backstopContent,
+                         after: escalateAt.addingTimeInterval(SplitWatchAlarmPolicy.backstopGrace).timeIntervalSince(date))
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, escalateAt.timeIntervalSince(date)), execute: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, dueAt.timeIntervalSince(date)), execute: dueCheck)
+        trace("split watch alarm: missedReading due in %{public}@ minutes left to the Watch, phone sounds %{public}@ minutes after that unless answered", log: log, category: ConstantsLog.categoryAlertManager, type: .info, Int(dueAt.timeIntervalSince(date) / 60).description, defaults.splitWatchAlarmEscalationMinutes.description)
+        return true
+    }
+
+    /// Whether the phone is waiting for the Watch on this kind (nobody answered, not yet escalated).
+    func isWaiting(_ alert: GlucoseAlert) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return episodes[alert] != nil
+    }
+
+    /// A new reading (or Missed Reading switched off or rescheduled) ends a planned Missed Reading:
+    /// the phone stops waiting for it, without sounding.
+    func cancelMissedReading() {
+        end(.missedReading, fire: false)
     }
 
     /// Settings > Alarm Types "Test on Watch", with no episode, backstop or escalation. Live when
@@ -195,25 +251,28 @@ final class SplitWatchAlarmCoordinator {
 
     /// The user responded (opened, dismissed or snoozed). respondedAt and readingAt come from a
     /// Watch response; nil respondedAt is a response on the phone, which always answers.
-    func userResponded(_ alert: GlucoseAlert, respondedAt: Date? = nil, readingAt: Date? = nil) {
+    /// - returns: true when it ended an alarm the phone was waiting on.
+    @discardableResult
+    func userResponded(_ alert: GlucoseAlert, respondedAt: Date? = nil, readingAt: Date? = nil) -> Bool {
         lock.lock()
         if let respondedAt, respondedAt >= (watchResponses[alert]?.at ?? .distantPast) {
             watchResponses[alert] = Response(at: respondedAt, readingAt: readingAt)
         }
         guard let episode = episodes[alert] else {
             lock.unlock()
-            return
+            return false
         }
         let answers = respondedAt.map {
-            SplitWatchAlarmPolicy.responseAnswers(respondedAt: $0, responseReadingAt: readingAt,
+            SplitWatchAlarmPolicy.responseAnswers(alert, respondedAt: $0, responseReadingAt: readingAt,
                                                   episodeStart: episode.start, episodeReadingAt: episode.readingAt)
         } ?? true
         lock.unlock()
         guard answers else {
             trace("split watch alarm: an older Watch response does not answer the current %{public}@ alarm", log: log, category: ConstantsLog.categoryAlertManager, type: .info, alert.rawValue)
-            return
+            return false
         }
         end(alert, fire: false)
+        return true
     }
 
     /// Snooze All, or any change that makes pending Watch alarms obsolete.
@@ -267,6 +326,7 @@ final class SplitWatchAlarmCoordinator {
         lock.unlock()
         guard let episode else { return }
         episode.timer?.cancel()
+        episode.dueCheck?.cancel()
         let identifier = Self.backstopIdentifier(for: alert)
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [identifier])
         if !fire { notificationCenter.removeDeliveredNotifications(withIdentifiers: [identifier]) }
@@ -288,13 +348,17 @@ final class SplitWatchAlarmCoordinator {
 }
 
 extension AlertKind {
-    /// Glucose threshold alarms that Split mode can hand to the Watch. Everything else stays on the phone.
+    /// Alarms that Split mode can hand to the Watch: the glucose thresholds, Fast Drop, Fast Rise and
+    /// Missed Reading. Everything else stays on the phone.
     var splitWatchAlert: DirectWatchAlertPolicy.GlucoseAlert? {
         switch self {
         case .verylow: return .urgentLow
         case .low: return .low
         case .high: return .high
         case .veryhigh: return .urgentHigh
+        case .fastdrop: return .fastDrop
+        case .fastrise: return .fastRise
+        case .missedreading: return .missedReading
         default: return nil
         }
     }
@@ -305,6 +369,9 @@ extension AlertKind {
         case .low: self = .low
         case .high: self = .high
         case .urgentHigh: self = .veryhigh
+        case .fastDrop: self = .fastdrop
+        case .fastRise: self = .fastrise
+        case .missedReading: self = .missedreading
         }
     }
 }
