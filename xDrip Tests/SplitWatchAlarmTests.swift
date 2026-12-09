@@ -559,12 +559,12 @@ final class SplitWatchAlarmTests: XCTestCase {
         let test = DirectWatchSplitAlarm.test(title: "TEST: Loud", body: "", at: now)
         XCTAssertTrue(test.isTest)
         XCTAssertEqual(DirectWatchSplitAlarm.decode(test.payload), test)
-        XCTAssertEqual(test.notificationIdentifier, "splitWatchAlarm.test")
+        XCTAssertEqual(test.notificationKind, "splitWatchAlarm.test")
         for alert in DirectWatchAlertPolicy.GlucoseAlert.allCases {
             let real = DirectWatchSplitAlarm(id: UUID().uuidString, alert: alert, title: "", body: "", raisedAt: now)
             XCTAssertFalse(real.isTest)
-            XCTAssertNotEqual(real.notificationIdentifier, test.notificationIdentifier, "a test never replaces a real alarm on the Watch")
-            XCTAssertEqual(real.notificationIdentifier, "directWatch.\(alert.rawValue)", "a live copy replaces the Watch's own alarm, never doubles it")
+            XCTAssertNotEqual(real.notificationKind, test.notificationKind, "a test never replaces a real alarm on the Watch")
+            XCTAssertEqual(real.notificationKind, "directWatch.\(alert.rawValue)", "a live copy replaces the Watch's own alarm, never doubles it")
         }
         XCTAssertTrue(DirectWatchSplitAlarmAck(alarmID: test.id, alert: test.alert, snoozed: true, at: now).isTest)
         XCTAssertFalse(DirectWatchSplitAlarmAck(alarmID: nil, alert: .high, snoozed: true, at: now).isTest)
@@ -846,5 +846,109 @@ final class SplitWatchAlarmTests: XCTestCase {
         harness.link.link = .init(reachableNow: false, capability: .statusStale(at: harness.clock.date))
         harness.coordinator.escalateOverdue()
         XCTAssertEqual(fired, 1)
+    }
+
+    // MARK: - Watch notification identifiers (unique per posting, first copy + repeat)
+
+    private typealias Notes = WatchAlarmNotifications
+
+    func testEveryPostingGetsUniqueIdentifiersUnderItsKind() {
+        XCTAssertEqual(Notes.repeatDelay, 5)
+        var seen = Set<String>()
+        for kind in Notes.allKinds {
+            for _ in 0..<50 {
+                let posting = Notes.Posting(kind: kind)
+                XCTAssertNotEqual(posting.firstIdentifier, posting.repeatIdentifier)
+                XCTAssertNotEqual(posting.firstIdentifier, kind, "never the fixed identifier watchOS would only update")
+                for identifier in posting.identifiers {
+                    XCTAssertTrue(seen.insert(identifier).inserted, "\(identifier) reused")
+                    XCTAssertTrue(Notes.belongs(identifier, to: kind))
+                    XCTAssertTrue(Notes.belongs(identifier, to: posting.id))
+                }
+            }
+        }
+        XCTAssertEqual(seen.count, Notes.allKinds.count * 100)
+        let posting = Notes.Posting(kind: "directWatch.low", token: "abc")
+        XCTAssertEqual(posting.id, "directWatch.low.abc")
+        XCTAssertEqual(posting.firstIdentifier, "directWatch.low.abc.1")
+        XCTAssertEqual(posting.repeatIdentifier, "directWatch.low.abc.2")
+    }
+
+    func testTwoTestsAndTwoAlarmsOfOneKindNeverShareAnIdentifier() {
+        let first = DirectWatchSplitAlarm.test(title: "TEST", body: "", at: now)
+        let second = DirectWatchSplitAlarm.test(title: "TEST", body: "", at: now)
+        XCTAssertEqual(first.notificationKind, second.notificationKind)
+        XCTAssertNotEqual(Notes.Posting(kind: first.notificationKind).firstIdentifier,
+                          Notes.Posting(kind: second.notificationKind).firstIdentifier,
+                          "a second test while the first is still in Notification Center must alert, not update")
+        XCTAssertNotEqual(Notes.Posting(kind: Notes.kind(for: .low)).firstIdentifier, Notes.Posting(kind: Notes.kind(for: .low)).firstIdentifier)
+    }
+
+    func testKindMatchingIsExactOrDotPrefixed() {
+        XCTAssertTrue(Notes.belongs("directWatch.low", to: "directWatch.low"), "the fixed identifier of older builds")
+        XCTAssertTrue(Notes.belongs("directWatch.low.x.1", to: "directWatch.low"))
+        XCTAssertFalse(Notes.belongs("directWatch.urgentLow.x.1", to: "directWatch.low"))
+        XCTAssertFalse(Notes.belongs("directWatch.lowish.x.1", to: "directWatch.low"))
+        XCTAssertFalse(Notes.belongs("directWatch.urgentHigh.x.1", to: "directWatch.high"))
+        XCTAssertFalse(Notes.belongs("directWatch.lastLowAlert", to: "directWatch.low"))
+        XCTAssertFalse(Notes.belongs("splitWatchAlarm.test.x.1", to: "splitWatchAlarm.high"))
+        XCTAssertEqual(Notes.kinds(for: .high), ["directWatch.high", "splitWatchAlarm.high"])
+        let all = ["directWatch.missed", "directWatch.low", "directWatch.low.a.1", "directWatch.urgentLow.b.2",
+                   "splitWatchAlarm.low", "splitWatchAlarm.test.c.1", "directWatch.high.d.2"]
+        XCTAssertEqual(Notes.matching(Notes.kinds(for: .low), in: all),
+                       ["directWatch.low", "directWatch.low.a.1", "splitWatchAlarm.low"], "a snooze of Low clears every Low copy, nothing else")
+        XCTAssertEqual(Notes.matching(["directWatch.missed"], in: all), ["directWatch.missed"])
+    }
+
+    func testPostingIDFromUserInfo() {
+        let posting = Notes.Posting(kind: Notes.testKind, token: "t")
+        XCTAssertEqual(Notes.Posting(postingID: posting.id), posting)
+        XCTAssertEqual(Notes.Posting(postingID: "directWatch.urgentLow.u")?.kind, "directWatch.urgentLow")
+        XCTAssertEqual(Notes.Posting(postingID: "directWatch.urgentLow.u")?.repeatIdentifier, "directWatch.urgentLow.u.2")
+        XCTAssertNil(Notes.Posting(postingID: nil), "older builds carry no posting")
+        XCTAssertNil(Notes.Posting(postingID: "directWatch.low"))
+        XCTAssertNil(Notes.Posting(postingID: "directWatch.low."))
+        XCTAssertNil(Notes.Posting(postingID: "directWatch.missed.x"))
+    }
+
+    func testBeforePostingRemovesOlderOfTheSameKindOnly() {
+        let new = Notes.Posting(kind: "directWatch.low", token: "new")
+        let old = Notes.Posting(kind: "directWatch.low", token: "old")
+        let urgent = Notes.Posting(kind: "directWatch.urgentLow", token: "u")
+        let test = Notes.Posting(kind: Notes.testKind, token: "t")
+        let delivered = [old.firstIdentifier, "directWatch.low", urgent.firstIdentifier, test.firstIdentifier, "directWatch.missed"]
+        let pending = [old.repeatIdentifier, urgent.repeatIdentifier, new.repeatIdentifier, "directWatch.missed"]
+        let remove = Notes.toRemoveBeforePosting(new, delivered: delivered, pending: pending)
+        XCTAssertEqual(remove.delivered, [old.firstIdentifier, "directWatch.low"])
+        XCTAssertEqual(remove.pending, [old.repeatIdentifier], "an older repeat never sounds after the new alarm")
+        let testRemove = Notes.toRemoveBeforePosting(Notes.Posting(kind: Notes.testKind), delivered: delivered, pending: pending)
+        XCTAssertEqual(testRemove.delivered, [test.firstIdentifier], "a test only replaces an older test")
+        XCTAssertEqual(testRemove.pending, [])
+    }
+
+    func testRepeatShownRemovesTheFirstCopy() {
+        let posting = Notes.Posting(kind: "directWatch.high", token: "h")
+        let other = Notes.Posting(kind: "directWatch.urgentHigh", token: "uh")
+        let delivered = [posting.firstIdentifier, other.firstIdentifier]
+        XCTAssertEqual(Notes.toRemoveWhenShown(posting.repeatIdentifier, delivered: delivered + [posting.repeatIdentifier]),
+                       [posting.firstIdentifier])
+        XCTAssertEqual(Notes.toRemoveWhenShown(posting.firstIdentifier, delivered: [posting.firstIdentifier, other.firstIdentifier]), [])
+        XCTAssertEqual(Notes.toRemoveWhenShown("directWatch.missed", delivered: delivered), [], "not an alarm kind")
+    }
+
+    func testTidyKeepsTheNewestPerKind() {
+        let low = Notes.Posting(kind: "directWatch.low", token: "l")
+        let test = Notes.Posting(kind: Notes.testKind, token: "t")
+        let t0 = now
+        let t5 = now.addingTimeInterval(5)
+        XCTAssertEqual(Notes.superseded(delivered: [(low.firstIdentifier, t0)]), [], "a repeat still pending: the first stays")
+        let removed = Notes.superseded(delivered: [(low.firstIdentifier, t0), (low.repeatIdentifier, t5),
+                                                   (test.firstIdentifier, t0), ("directWatch.missed", t0)])
+        XCTAssertEqual(removed, [low.firstIdentifier])
+        XCTAssertEqual(Notes.superseded(delivered: [(low.firstIdentifier, t0), (low.repeatIdentifier, t0)]), [low.firstIdentifier],
+                       "same timestamp: the repeat is kept")
+        XCTAssertEqual(Set(Notes.superseded(delivered: [(test.firstIdentifier, t0), (test.repeatIdentifier, t5),
+                                                        ("splitWatchAlarm.test", t0)])),
+                       [test.firstIdentifier, "splitWatchAlarm.test"])
     }
 }

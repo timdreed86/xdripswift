@@ -1174,10 +1174,22 @@ import WatchKit
         }
     }
 
+    /// Removes these fixed identifiers, and every unique alarm identifier posted under them as a kind
+    /// ("directWatch.low" also removes "directWatch.low.<token>.1" and ".2"), pending and delivered.
     private func clearNotifications(_ identifiers: [String]) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        // Only the unique ones here: a fixed identifier (directWatch.missed) may be re-added meanwhile.
+        let unique = { (found: [String]) in WatchAlarmNotifications.matching(identifiers, in: found).filter { !identifiers.contains($0) } }
+        center.getPendingNotificationRequests { requests in
+            let ids = unique(requests.map(\.identifier))
+            if !ids.isEmpty { center.removePendingNotificationRequests(withIdentifiers: ids) }
+        }
+        center.getDeliveredNotifications { notifications in
+            let ids = unique(notifications.map(\.request.identifier))
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        }
     }
 
     func setUrgentLowNotificationsEnabled(_ enabled: Bool) {
@@ -1281,6 +1293,7 @@ import WatchKit
         let share = uploadCoordinator.dexcomShareUploader
         log("Cloud upload route: measuredAt=\(reading.measuredAt.ISO8601Format()), iPhoneReachable=\(phoneReachable), phoneSyncDisabled=\(phoneSyncDisabled), enabled=\(uploadCoordinator.cloudUploadEnabled), Nightscout(queued=\(ownership.nightscout), ready=\(nightscout.isReady), scheduleActive=\(nightscout.scheduleIsActive), pending=\(nightscout.pendingCount)), DexcomShare(queued=\(ownership.dexcomShare), ready=\(share.isReady), scheduleActive=\(share.scheduleIsActive), pending=\(share.pendingCount))")
         status = TextsDirectWatch.readingReceived
+        removeSupersededAlarmNotifications()
         log("Stored Watch reading at \(reading.measuredAt), mg/dL=\(reading.mgDl), pending=\(pendingCount)")
         updateMissedReadingNotification()
         let now = Date()
@@ -1305,7 +1318,7 @@ import WatchKit
                     repeatInterval: DirectWatchAlertPolicy.repeatInterval(splitMode: split)),
                !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) {
                 let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
-                notify(title: Self.title(for: alert), body: value, identifier: "directWatch.\(alert.rawValue)", alert: alert,
+                notify(title: Self.title(for: alert), body: value, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
                        readingAt: reading.measuredAt, mgDl: reading.mgDl)
             }
         }
@@ -1335,9 +1348,10 @@ import WatchKit
     }
 
     /// Posts a glucose alarm: haptic always, sound unless the Watch is in Silent Mode (watchOS does
-    /// not let apps override it). Records it for the repeat interval and dedupe, and in Split mode
-    /// tells the phone it was raised (the phone keeps waiting for a response).
-    private func notify(title: String, body: String, identifier: String, alert: DirectWatchAlertPolicy.GlucoseAlert,
+    /// not let apps override it), then once more after WatchAlarmNotifications.repeatDelay. Records it
+    /// for the repeat interval and dedupe, and in Split mode tells the phone it was raised (the phone
+    /// keeps waiting for a response).
+    private func notify(title: String, body: String, kind: String, alert: DirectWatchAlertPolicy.GlucoseAlert,
                         readingAt: Date?, mgDl: Double?, alarmID: String? = nil, completion: ((Error?) -> Void)? = nil) {
         let now = Date()
         let content = UNMutableNotificationContent()
@@ -1362,15 +1376,75 @@ import WatchKit
             lastRaisedReadings[alert] = readingAt
             UserDefaults.standard.set(try? JSONEncoder().encode(lastRaisedReadings), forKey: ConstantsDirectWatch.lastRaisedReadingsKey)
         }
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { [weak self] error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.log("Local alert \(identifier) posted=\(error == nil) \(error?.localizedDescription ?? ""), \(body), reading=\(readingAt?.ISO8601Format() ?? "none"), split=\(self.splitAlarmMode)")
-                if error == nil && self.splitAlarmMode {
-                    self.sendToPhone(DirectWatchSplitAlarmRaised(alert: alert, raisedAt: now, readingAt: readingAt, mgDl: mgDl).payload)
-                }
-                completion?(error)
+        postAlarmNotification(content, kind: kind) { [weak self] identifier, error in
+            guard let self else { return }
+            self.log("Local alert \(identifier) posted=\(error == nil) \(error?.localizedDescription ?? ""), \(body), reading=\(readingAt?.ISO8601Format() ?? "none"), split=\(self.splitAlarmMode)")
+            if error == nil && self.splitAlarmMode {
+                self.sendToPhone(DirectWatchSplitAlarmRaised(alert: alert, raisedAt: now, readingAt: readingAt, mgDl: mgDl).payload)
             }
+            completion?(error)
+        }
+    }
+
+    /// Posts an alarm or test with a unique identifier, so watchOS shows a banner and sounds every
+    /// time instead of silently updating a notification still in Notification Center. Removes the
+    /// older ones of the same kind first (one per kind stays), then schedules the repeat copy
+    /// WatchAlarmNotifications.repeatDelay later. The repeat replaces the first: removed in
+    /// willPresent when the app is in front, else by the tidy pass below or the next posting.
+    /// Calls completion on the main queue with the first copy's identifier.
+    private func postAlarmNotification(_ content: UNMutableNotificationContent, kind: String,
+                                       completion: @escaping (String, Error?) -> Void) {
+        let posting = WatchAlarmNotifications.Posting(kind: kind)
+        var userInfo = content.userInfo
+        userInfo[ConstantsDirectWatch.alarmPostingUserInfoKey] = posting.id
+        content.userInfo = userInfo
+        content.threadIdentifier = kind
+        let first = UNNotificationRequest(identifier: posting.firstIdentifier, content: content, trigger: nil)
+        let second = UNNotificationRequest(identifier: posting.repeatIdentifier, content: content,
+                                           trigger: UNTimeIntervalNotificationTrigger(timeInterval: WatchAlarmNotifications.repeatDelay, repeats: false))
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { delivered in
+            center.getPendingNotificationRequests { pending in
+                let older = WatchAlarmNotifications.toRemoveBeforePosting(posting, delivered: delivered.map(\.request.identifier),
+                                                                         pending: pending.map(\.identifier))
+                if !older.pending.isEmpty { center.removePendingNotificationRequests(withIdentifiers: older.pending) }
+                if !older.delivered.isEmpty { center.removeDeliveredNotifications(withIdentifiers: older.delivered) }
+                center.add(first) { error in
+                    guard error == nil else {
+                        DispatchQueue.main.async { completion(first.identifier, error) }
+                        return
+                    }
+                    center.add(second) { repeatError in
+                        DispatchQueue.main.async { [weak self] in
+                            if let repeatError { self?.log("Repeat \(second.identifier) not scheduled: \(repeatError.localizedDescription)") }
+                            completion(first.identifier, nil)
+                            // Best effort while the app still runs: leave only the repeat once it is delivered.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + WatchAlarmNotifications.repeatDelay + 1) { [weak self] in
+                                self?.removeSupersededAlarmNotifications()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leaves the newest delivered alarm notification per kind (the repeat once it was delivered).
+    func removeSupersededAlarmNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notifications in
+            let ids = WatchAlarmNotifications.superseded(delivered: notifications.map { (identifier: $0.request.identifier, date: $0.date) })
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
+
+    /// A copy of an alarm or test is on screen: remove the other delivered ones of its kind (the
+    /// first copy, when its repeat arrives).
+    func alarmNotificationShown(_ identifier: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notifications in
+            let ids = WatchAlarmNotifications.toRemoveWhenShown(identifier, delivered: notifications.map(\.request.identifier))
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
         }
     }
 
@@ -1467,7 +1541,7 @@ import WatchKit
                     }
                     return
                 }
-                self.notify(title: alarm.title, body: alarm.body, identifier: alarm.notificationIdentifier, alert: alarm.alert,
+                self.notify(title: alarm.title, body: alarm.body, kind: alarm.notificationKind, alert: alarm.alert,
                             readingAt: alarm.readingAt, mgDl: nil, alarmID: alarm.id) { error in
                     reply(error == nil ? [DirectWatchSplitAlarm.deliveredKey: alarm.id]
                           : [DirectWatchSplitAlarm.refusedKey: error?.localizedDescription ?? "posting failed"])
@@ -1526,30 +1600,38 @@ import WatchKit
         content.categoryIdentifier = ConstantsDirectWatch.alarmCategoryID
         content.userInfo = [ConstantsDirectWatch.alarmKindUserInfoKey: alarm.alert.rawValue,
                             ConstantsDirectWatch.alarmIDUserInfoKey: alarm.id]
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: alarm.notificationIdentifier, content: content, trigger: nil)) { error in
-            DispatchQueue.main.async { [weak self] in
-                self?.log("Split alarm test \(alarm.id) posted=\(error == nil) \(error?.localizedDescription ?? "")")
-                self?.sendToPhone(DirectWatchSplitTestReport(alarmID: alarm.id, shown: error == nil, at: Date(),
-                                                             reason: error?.localizedDescription).payload)
-                completion(error)
-            }
+        postAlarmNotification(content, kind: alarm.notificationKind) { [weak self] identifier, error in
+            self?.log("Split alarm test \(alarm.id) posted=\(error == nil) as \(identifier) \(error?.localizedDescription ?? "")")
+            self?.sendToPhone(DirectWatchSplitTestReport(alarmID: alarm.id, shown: error == nil, at: Date(),
+                                                         reason: error?.localizedDescription).payload)
+            completion(error)
         }
     }
 
-    /// The phone's snooze state replaces the local copy. Snoozed alarms are removed from the screen.
+    /// The phone's snooze state replaces the local copy. Snoozed alarms are removed from the screen,
+    /// and their repeat copies not yet shown are cancelled.
     func receiveAlarmSnoozes(_ snoozes: DirectWatchAlarmSnoozes) {
         alarmSnoozes = snoozes
         saveAlarmSnoozes()
         let now = Date()
         let snoozed = DirectWatchAlertPolicy.GlucoseAlert.allCases.filter { snoozes.isSnoozed($0, at: now) }
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: snoozed.flatMap {
-            ["directWatch.\($0.rawValue)", "splitWatchAlarm.\($0.rawValue)"]
-        })
+        guard !snoozed.isEmpty else { return }
+        clearNotifications(snoozed.flatMap { WatchAlarmNotifications.kinds(for: $0) })
+    }
+
+    /// The user answered one copy of an alarm or test: the other copy is not needed (a pending repeat
+    /// never sounds, a delivered first copy goes).
+    private func removeOtherCopies(ofPosting postingID: String?) {
+        guard let posting = WatchAlarmNotifications.Posting(postingID: postingID) else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: posting.identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: posting.identifiers)
     }
 
     /// The user opened, dismissed or snoozed a glucose alarm here. Tell the phone so it stops its
     /// escalation and, for a snooze, snoozes the same alarm on the phone.
-    func respondToAlarm(kind: String?, alarmID: String?, readingAt: Date? = nil, snoozed: Bool) {
+    func respondToAlarm(kind: String?, alarmID: String?, readingAt: Date? = nil, postingID: String? = nil, snoozed: Bool) {
+        removeOtherCopies(ofPosting: postingID)
         guard let kind, let alert = DirectWatchAlertPolicy.GlucoseAlert(rawValue: kind) else { return }
         guard !DirectWatchSplitAlarm.isTestID(alarmID) else {
             // A test from the phone's Alarm Types settings: no local snooze, nothing to tell the phone.
@@ -1573,14 +1655,22 @@ import WatchKit
         let center = UNUserNotificationCenter.current()
         center.getDeliveredNotifications { notifications in
             let alarms = notifications.filter { $0.request.content.categoryIdentifier == ConstantsDirectWatch.alarmCategoryID }
-            let responses = alarms.map { ($0.request.content.userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String,
-                                          $0.request.content.userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String,
-                                          ($0.request.content.userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:))) }
             let identifiers = alarms.map(\.request.identifier)
+            // Both copies of one posting answer once.
+            var postings = Set<String>()
+            let responses = alarms.compactMap { notification -> (String?, String?, Date?, String?)? in
+                let userInfo = notification.request.content.userInfo
+                let posting = userInfo[ConstantsDirectWatch.alarmPostingUserInfoKey] as? String
+                if let posting, !postings.insert(posting).inserted { return nil }
+                return (userInfo[ConstantsDirectWatch.alarmKindUserInfoKey] as? String,
+                        userInfo[ConstantsDirectWatch.alarmIDUserInfoKey] as? String,
+                        (userInfo[ConstantsDirectWatch.alarmReadingUserInfoKey] as? Double).map(Date.init(timeIntervalSince1970:)),
+                        posting)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard !responses.isEmpty else { return }
                 center.removeDeliveredNotifications(withIdentifiers: identifiers)
-                responses.forEach { self?.respondToAlarm(kind: $0.0, alarmID: $0.1, readingAt: $0.2, snoozed: false) }
+                responses.forEach { self?.respondToAlarm(kind: $0.0, alarmID: $0.1, readingAt: $0.2, postingID: $0.3, snoozed: false) }
             }
         }
     }
