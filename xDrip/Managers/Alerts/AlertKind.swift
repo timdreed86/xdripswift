@@ -778,6 +778,28 @@ public enum AlertKind: Int, CaseIterable {
     }
 }
 
+extension AlertKind {
+    /// High, Low, Very High and Very Low: notification title and body with the reading, unit and
+    /// trend, e.g. ("\u{203C}\u{FE0F} 48 mg/dL \u{2193} \u{00B7} VERY LOW ALARM", "48 mg/dL \u{2193}").
+    /// Nil for every other kind, which keep their existing text.
+    func glucoseNotificationText(valueText: String, isMgDl: Bool, trendArrow: String?) -> (title: String, body: String)? {
+        switch self {
+        case .low, .high, .verylow, .veryhigh:
+            let reading = GlucoseAlarmNotificationText.reading(valueText: valueText, isMgDl: isMgDl, trendArrow: trendArrow)
+            let title = GlucoseAlarmNotificationText.title(reading: reading,
+                                                           name: createAlertTitleForBgReadingAlerts(alertKind: self).uppercased(),
+                                                           prefix: alertUrgencyType().alertTitlePrefix)
+            return (title, reading)
+        case .fastdrop, .fastrise, .missedreading, .calibration, .batterylow, .dexcomG5BatteryLow, .dexcomG7BatteryLow,
+             .phonebatterylow, .notlooping, .sensorTransmitterFailure, .sensorEndingSoon, .sensorExpectedExpiry:
+            return nil
+        }
+    }
+
+    /// Very Low and Very High: drawn red on the notification image; Low and High yellow.
+    var isUrgentGlucoseThreshold: Bool { self == .verylow || self == .veryhigh }
+}
+
 // specifically for high, low, very high, very low because these need the same kind of alertTitle
 private func createAlertTitleForBgReadingAlerts(alertKind: AlertKind) -> String {
     // the start of the body, which says like "High Alert"

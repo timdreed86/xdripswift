@@ -1390,8 +1390,8 @@ import WatchKit
                     isMgDl: configuration.isMgDl,
                     repeatInterval: DirectWatchAlertPolicy.repeatInterval(splitMode: split)),
                !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) {
-                let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
-                notify(title: Self.title(for: alert), body: value, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
+                let text = thresholdAlarmText(alert, reading: reading, configuration: configuration)
+                notify(title: text.title, body: text.body, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
                        readingAt: reading.measuredAt, mgDl: reading.mgDl)
             }
         }
@@ -1436,6 +1436,12 @@ import WatchKit
                                                             isSnoozed: { [alarmSnoozes] in alarmSnoozes.isSnoozed($0, at: now) },
                                                             isMgDl: configuration.isMgDl),
               !DirectWatchAlertPolicy.isDuplicate(alert, readingAt: reading.measuredAt, lastRaisedReadings: lastRaisedReadings) else { return }
+        if DirectWatchAlertPolicy.GlucoseAlert.thresholdAlerts.contains(alert) {
+            let text = thresholdAlarmText(alert, reading: reading, configuration: configuration, previous: previous)
+            notify(title: text.title, body: text.body, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
+                   readingAt: reading.measuredAt, mgDl: reading.mgDl)
+            return
+        }
         let value = configuration.isMgDl ? String(format: "%.0f mg/dL", reading.mgDl) : String(format: "%.1f mmol/L", reading.mgDl / 18)
         var body = value
         if let previous, alert == .fastDrop || alert == .fastRise {
@@ -1444,6 +1450,24 @@ import WatchKit
         }
         notify(title: Self.title(for: alert), body: body, kind: WatchAlarmNotifications.kind(for: alert), alert: alert,
                readingAt: reading.measuredAt, mgDl: reading.mgDl)
+    }
+
+    /// High, Low, Urgent High and Urgent Low: the reading, unit and trend in the title (shown on the
+    /// short look) and the body: "48 mg/dL \u{2193} \u{00B7} xDrip: urgent low glucose", "48 mg/dL \u{2193}".
+    /// The trend comes from the reading before (`previous`, else the newest at least
+    /// DirectWatchAlertPolicy.rateMinimumReadingGap older); none if that is too old.
+    private func thresholdAlarmText(_ alert: DirectWatchAlertPolicy.GlucoseAlert, reading: DirectWatchReading,
+                                    configuration: DirectWatchConfiguration,
+                                    previous: (measuredAt: Date, mgDl: Double)? = nil) -> (title: String, body: String) {
+        let previous = previous ?? DirectWatchAlertPolicy.rateComparisonReading(
+            latestAt: reading.measuredAt,
+            readings: readings.filter { $0.id != reading.id && $0.belongs(to: configuration) }.map { (measuredAt: $0.measuredAt, mgDl: $0.mgDl) })
+        let arrow = GlucoseAlarmNotificationText.trendArrow(latest: reading.mgDl, latestAt: reading.measuredAt,
+                                                            previous: previous?.mgDl, previousAt: previous?.measuredAt)
+        let text = GlucoseAlarmNotificationText.reading(
+            valueText: GlucoseAlarmNotificationText.valueText(mgDl: reading.mgDl, isMgDl: configuration.isMgDl),
+            isMgDl: configuration.isMgDl, trendArrow: arrow)
+        return (GlucoseAlarmNotificationText.title(reading: text, name: Self.title(for: alert)), text)
     }
 
     private static func title(for alert: DirectWatchAlertPolicy.GlucoseAlert) -> String {

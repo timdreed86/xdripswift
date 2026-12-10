@@ -1315,10 +1315,19 @@ public class AlertManager: NSObject {
             // create the content for the alert notification, set body and text, category and also attachments and userInfo dict if available
             let content = UNMutableNotificationContent()
             
-            // keep not looping minimal. Other alerts keep the shared prefix, title and value format
+            // High, Low, Very High and Very Low carry the reading, unit and trend in the title and
+            // the body, so it shows on the banner, the lock screen and the Watch without opening the
+            // notification. Keep not looping minimal. Other alerts keep the shared prefix, title and value format
+            let glucoseText = lastBgReading.flatMap { reading in
+                alertKind.glucoseNotificationText(valueText: reading.finalValue.mgDlToMmolAndToString(mgDl: isMgDl), isMgDl: isMgDl,
+                                                  trendArrow: reading.hideSlope ? nil : reading.slopeArrow())
+            }
             if let alertTitle = alertTitle, let alertBody = alertBody {
                 if alertKind == .notlooping {
                     content.title = alertTitle
+                } else if let glucoseText {
+                    content.title = glucoseText.title
+                    content.body = glucoseText.body
                 } else {
                     content.title = alertKind.alertUrgencyType().alertTitlePrefix + " " + alertTitle.uppercased() + " " + alertBody
                 }
@@ -1395,7 +1404,23 @@ public class AlertManager: NSObject {
             // Render only for a glucose alert that will actually be submitted. A failed render
             // must omit the thumbnail rather than attach an image from an earlier reading.
             // Rendering is optional: never block a background caller waiting for the UI thread.
-            if includesGlucose, !bgReadings.isEmpty, Thread.isMainThread {
+            // High, Low, Very High and Very Low: the thumbnail is the reading itself (big digits, red
+            // for Very, yellow otherwise). The chart stays in the expanded notification (userInfo).
+            // Optional: if drawing or writing fails, the notification goes without an image.
+            if glucoseText != nil, let lastBgReading,
+               let imageData = GlucoseAlarmNotificationImage.pngData(valueText: lastBgReading.finalValue.mgDlToMmolAndToString(mgDl: isMgDl),
+                                                                    unit: GlucoseAlarmNotificationText.unit(isMgDl: isMgDl),
+                                                                    trendArrow: lastBgReading.hideSlope ? nil : lastBgReading.slopeArrow(),
+                                                                    urgent: alertKind.isUrgentGlucoseThreshold) {
+                let thumbnailURL = URL.documentsDirectory.appendingPathComponent("\(ConstantsGlucoseChartSwiftUI.filenameNotificationThumbnailImage).png")
+                do {
+                    try imageData.write(to: thumbnailURL)
+                    content.attachments = [try UNNotificationAttachment(identifier: "thumbnail", url: thumbnailURL, options: [UNNotificationAttachmentOptionsThumbnailHiddenKey: false])]
+                } catch {
+                    content.attachments = []
+                    trace("in checkAlerts, failed to create glucose value notification image: %{public}@", log: log, category: ConstantsLog.categoryAlertManager, type: .error, error.localizedDescription)
+                }
+            } else if includesGlucose, !bgReadings.isEmpty, Thread.isMainThread {
                 // Reuse the expanded-chart fetch, but retain the thumbnail's shorter history window.
                 let thumbnailStart = Date().addingTimeInterval(-3600 * ConstantsGlucoseChartSwiftUI.hoursToShowNotificationThumbnailImage)
                 let thumbnailReadings = bgReadings.filter { $0.timeStamp >= thumbnailStart }
@@ -1666,3 +1691,46 @@ public class AlertManager: NSObject {
 }
 
 extension AlertManager: SensorHealthOneOffAlarmRaising {}
+
+/// The reading drawn as a notification thumbnail for High, Low, Very High and Very Low alarms:
+/// big bold digits over the unit and trend, on red (Very) or yellow. Nil if drawing fails.
+enum GlucoseAlarmNotificationImage {
+    static let size = CGSize(width: 300, height: 300)
+
+    static func pngData(valueText: String, unit: String, trendArrow: String?, urgent: Bool) -> Data? {
+        let value = valueText.trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty else { return nil }
+        let background = urgent ? UIColor(red: 0.84, green: 0.11, blue: 0.11, alpha: 1) : UIColor(red: 1, green: 0.80, blue: 0, alpha: 1)
+        let foreground = urgent ? UIColor.white : UIColor.black
+        let secondLine = [unit, trendArrow?.trimmingCharacters(in: .whitespaces) ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
+
+        // Largest bold size at which the value fits with a margin.
+        let maxWidth = size.width - 40
+        var valueSize: CGFloat = 160
+        var valueAttributes: [NSAttributedString.Key: Any] = [:]
+        var valueBounds = CGSize.zero
+        repeat {
+            valueAttributes = [.font: UIFont.systemFont(ofSize: valueSize, weight: .heavy), .foregroundColor: foreground]
+            valueBounds = (value as NSString).size(withAttributes: valueAttributes)
+            valueSize -= 6
+        } while valueBounds.width > maxWidth && valueSize > 30
+        let lineAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 48, weight: .semibold), .foregroundColor: foreground]
+        let lineBounds = secondLine.isEmpty ? .zero : (secondLine as NSString).size(withAttributes: lineAttributes)
+        let gap: CGFloat = secondLine.isEmpty ? 0 : 4
+        let top = (size.height - valueBounds.height - gap - lineBounds.height) / 2
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let data = UIGraphicsImageRenderer(size: size, format: format).pngData { _ in
+            background.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 56).fill()
+            (value as NSString).draw(at: CGPoint(x: (size.width - valueBounds.width) / 2, y: top), withAttributes: valueAttributes)
+            if !secondLine.isEmpty {
+                (secondLine as NSString).draw(at: CGPoint(x: (size.width - lineBounds.width) / 2, y: top + valueBounds.height + gap),
+                                              withAttributes: lineAttributes)
+            }
+        }
+        return data.isEmpty ? nil : data
+    }
+}
