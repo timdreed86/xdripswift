@@ -5,6 +5,7 @@
 //  Copyright © 2026 Johan Degraeve. All rights reserved.
 //
 
+import UIKit
 import UserNotifications
 import XCTest
 @testable import xdrip
@@ -1353,5 +1354,103 @@ final class SplitWatchAlarmTests: XCTestCase {
         XCTAssertEqual(WatchAlarmNotifications.Posting(postingID: posting.id), posting)
         XCTAssertEqual(Alert(rawValue: "missedReading"), .missedReading)
         XCTAssertEqual(Alert.allCases.prefix(4), [.urgentLow, .low, .high, .urgentHigh], "raw values cross WatchConnectivity: new cases only at the end")
+    }
+}
+
+// MARK: - The reading on High, Low, Very High and Very Low notifications
+
+extension SplitWatchAlarmTests {
+    private typealias Text = GlucoseAlarmNotificationText
+    private var urgent: String { "\u{203C}\u{FE0F}" }
+
+    func testPhoneLowTitleAndBodyCarryReadingUnitAndTrendInMgDl() {
+        let text = AlertKind.low.glucoseNotificationText(valueText: "62", isMgDl: true, trendArrow: "\u{2198}")
+        XCTAssertEqual(text?.title, "62 mg/dL \u{2198} \u{00B7} " + Texts_Alerts.lowAlertTitle.uppercased())
+        XCTAssertEqual(text?.body, "62 mg/dL \u{2198}")
+    }
+
+    func testPhoneVeryLowTitleKeepsUrgentPrefixInMgDl() {
+        let text = AlertKind.verylow.glucoseNotificationText(valueText: "48", isMgDl: true, trendArrow: "\u{2193}")
+        XCTAssertEqual(text?.title, urgent + " 48 mg/dL \u{2193} \u{00B7} " + Texts_Alerts.veryLowAlertTitle.uppercased())
+        XCTAssertEqual(text?.body, "48 mg/dL \u{2193}")
+    }
+
+    func testPhoneHighTitleAndBodyInMmol() {
+        let text = AlertKind.high.glucoseNotificationText(valueText: "13.9", isMgDl: false, trendArrow: "\u{2197}")
+        XCTAssertEqual(text?.title, "13.9 mmol/L \u{2197} \u{00B7} " + Texts_Alerts.highAlertTitle.uppercased())
+        XCTAssertEqual(text?.body, "13.9 mmol/L \u{2197}")
+    }
+
+    func testPhoneVeryHighTitleAndBodyInMmol() {
+        let text = AlertKind.veryhigh.glucoseNotificationText(valueText: "22.2", isMgDl: false, trendArrow: "\u{2191}\u{2191}")
+        XCTAssertEqual(text?.title, urgent + " 22.2 mmol/L \u{2191}\u{2191} \u{00B7} " + Texts_Alerts.veryHighAlertTitle.uppercased())
+        XCTAssertEqual(text?.body, "22.2 mmol/L \u{2191}\u{2191}")
+    }
+
+    func testPhoneAllFourKindsInBothUnitsStartWithTheReading() {
+        for kind in [AlertKind.low, .verylow, .high, .veryhigh] {
+            for (value, isMgDl, unit) in [("62", true, "mg/dL"), ("3.4", false, "mmol/L")] {
+                guard let text = kind.glucoseNotificationText(valueText: value, isMgDl: isMgDl, trendArrow: "\u{2192}") else {
+                    return XCTFail("\(kind) has no glucose text")
+                }
+                let expectedPrefix = kind.isUrgentGlucoseThreshold ? urgent + " " : ""
+                XCTAssertTrue(text.title.hasPrefix(expectedPrefix + "\(value) \(unit) \u{2192} \u{00B7} "), "\(kind) \(unit): \(text.title)")
+                XCTAssertEqual(text.body, "\(value) \(unit) \u{2192}")
+            }
+        }
+    }
+
+    func testPhoneMissingTrendLeavesNoArrowOrStraySpace() {
+        for arrow in [nil, "", " "] as [String?] {
+            let text = AlertKind.low.glucoseNotificationText(valueText: "62", isMgDl: true, trendArrow: arrow)
+            XCTAssertEqual(text?.title, "62 mg/dL \u{00B7} " + Texts_Alerts.lowAlertTitle.uppercased())
+            XCTAssertEqual(text?.body, "62 mg/dL")
+        }
+        let mmol = AlertKind.veryhigh.glucoseNotificationText(valueText: "22.2", isMgDl: false, trendArrow: nil)
+        XCTAssertEqual(mmol?.body, "22.2 mmol/L")
+        XCTAssertEqual(mmol?.title, urgent + " 22.2 mmol/L \u{00B7} " + Texts_Alerts.veryHighAlertTitle.uppercased())
+    }
+
+    func testPhoneOtherKindsKeepTheirExistingText() {
+        for kind in AlertKind.allCases where ![.low, .verylow, .high, .veryhigh].contains(kind) {
+            XCTAssertNil(kind.glucoseNotificationText(valueText: "62", isMgDl: true, trendArrow: "\u{2192}"), "\(kind)")
+        }
+    }
+
+    func testWatchValueTextMatchesEarlierWatchFormat() {
+        XCTAssertEqual(Text.valueText(mgDl: 61.6, isMgDl: true), "62")
+        XCTAssertEqual(Text.valueText(mgDl: 62, isMgDl: false), "3.4")
+        XCTAssertEqual(Text.reading(valueText: Text.valueText(mgDl: 250, isMgDl: false), isMgDl: false, trendArrow: nil), "13.9 mmol/L")
+        XCTAssertEqual(Text.title(reading: "48 mg/dL \u{2193}", name: "xDrip: urgent low glucose"), "48 mg/dL \u{2193} \u{00B7} xDrip: urgent low glucose")
+        XCTAssertEqual(Text.title(reading: "48 mg/dL", name: ""), "48 mg/dL")
+    }
+
+    func testTrendArrowUsesBgReadingThresholds() {
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: -4), "\u{2193}\u{2193}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: -3.5), "\u{2193}\u{2193}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: -2.5), "\u{2193}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: -1.5), "\u{2198}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: 0), "\u{2192}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: 1.5), "\u{2197}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: 3), "\u{2191}")
+        XCTAssertEqual(Text.trendArrow(mgDlPerMinute: 4), "\u{2191}\u{2191}")
+        XCTAssertNil(Text.trendArrow(mgDlPerMinute: .nan))
+    }
+
+    func testWatchTrendNeedsARecentEarlierReading() {
+        XCTAssertEqual(Text.trendArrow(latest: 62, latestAt: now, previous: 72, previousAt: now.addingTimeInterval(-300)), "\u{2193}")
+        XCTAssertEqual(Text.trendArrow(latest: 62, latestAt: now, previous: 60, previousAt: now.addingTimeInterval(-300)), "\u{2192}")
+        XCTAssertNil(Text.trendArrow(latest: 62, latestAt: now, previous: nil, previousAt: nil))
+        XCTAssertNil(Text.trendArrow(latest: 62, latestAt: now, previous: 90, previousAt: now.addingTimeInterval(-16 * 60)))
+        XCTAssertNil(Text.trendArrow(latest: 62, latestAt: now, previous: 90, previousAt: now.addingTimeInterval(60)))
+    }
+
+    func testNotificationImageDrawsForBothSeveritiesAndWithoutTrend() throws {
+        for (value, unit, arrow, urgent) in [("48", "mg/dL", "\u{2193}" as String?, true), ("13.9", "mmol/L", nil, false), ("400", "mg/dL", "\u{2191}\u{2191}", true)] {
+            let data = try XCTUnwrap(GlucoseAlarmNotificationImage.pngData(valueText: value, unit: unit, trendArrow: arrow, urgent: urgent))
+            let image = try XCTUnwrap(UIImage(data: data))
+            XCTAssertEqual(image.size, GlucoseAlarmNotificationImage.size)
+        }
+        XCTAssertNil(GlucoseAlarmNotificationImage.pngData(valueText: " ", unit: "mg/dL", trendArrow: nil, urgent: false))
     }
 }

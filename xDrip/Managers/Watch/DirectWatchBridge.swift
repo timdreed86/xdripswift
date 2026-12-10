@@ -737,6 +737,62 @@ enum WatchAlarmNotifications {
     }
 }
 
+/// The reading on a High, Low, Urgent High or Urgent Low alarm notification, in the title as well
+/// as the body, so it shows on the iPhone banner and lock screen and on the Watch short look
+/// without opening the notification. Content only: identifiers, timing, sounds and snoozes are
+/// not touched. Shared by the phone (AlertKind.glucoseNotificationText) and the Watch.
+enum GlucoseAlarmNotificationText {
+    static let separator = " \u{00B7} "
+    /// Readings further apart than this give no trend arrow on the Watch.
+    static let trendMaximumReadingGap: TimeInterval = 15 * 60
+
+    static func unit(isMgDl: Bool) -> String { isMgDl ? "mg/dL" : "mmol/L" }
+
+    /// "62" or "3.4", as the Watch has always formatted it. The phone passes its own
+    /// (Double.mgDlToMmolAndToString).
+    static func valueText(mgDl: Double, isMgDl: Bool) -> String {
+        isMgDl ? String(format: "%.0f", mgDl) : String(format: "%.1f", mgDl / 18)
+    }
+
+    /// "62 mg/dL \u{2198}", or "62 mg/dL" without a trend.
+    static func reading(valueText: String, isMgDl: Bool, trendArrow: String?) -> String {
+        let base = "\(valueText.trimmingCharacters(in: .whitespaces)) \(unit(isMgDl: isMgDl))"
+        guard let arrow = trendArrow?.trimmingCharacters(in: .whitespaces), !arrow.isEmpty else { return base }
+        return "\(base) \(arrow)"
+    }
+
+    /// Reading first, so it stays visible when a small screen cuts the title:
+    /// "\u{203C}\u{FE0F} 48 mg/dL \u{2193} \u{00B7} VERY LOW ALARM", "62 mg/dL \u{2198} \u{00B7} LOW ALARM".
+    static func title(reading: String, name: String, prefix: String = "") -> String {
+        let prefix = prefix.trimmingCharacters(in: .whitespaces)
+        let name = name.trimmingCharacters(in: .whitespaces)
+        return (prefix.isEmpty ? "" : prefix + " ") + reading + (name.isEmpty ? "" : separator + name)
+    }
+
+    /// Arrow for a change in mg/dL per minute, with BgReading.slopeArrow's thresholds.
+    static func trendArrow(mgDlPerMinute: Double) -> String? {
+        guard mgDlPerMinute.isFinite else { return nil }
+        switch mgDlPerMinute {
+        case ...(-3.5): return "\u{2193}\u{2193}"
+        case ...(-2): return "\u{2193}"
+        case ...(-1): return "\u{2198}"
+        case ...1: return "\u{2192}"
+        case ...2: return "\u{2197}"
+        case ...3.5: return "\u{2191}"
+        default: return "\u{2191}\u{2191}"
+        }
+    }
+
+    /// Arrow from two readings (mg/dL). Nil without a previous reading, or when they are out of
+    /// order or more than trendMaximumReadingGap apart.
+    static func trendArrow(latest: Double, latestAt: Date, previous: Double?, previousAt: Date?) -> String? {
+        guard let previous, let previousAt, latest.isFinite, previous.isFinite else { return nil }
+        let gap = latestAt.timeIntervalSince(previousAt)
+        guard gap > 0, gap <= trendMaximumReadingGap else { return nil }
+        return trendArrow(mgDlPerMinute: (latest - previous) / (gap / 60))
+    }
+}
+
 /// Watch to phone: the user responded to an alarm (opened, tapped, dismissed or snoozed).
 /// alarmID is set only for live copies and tests. readingAt is the reading the alarm was for.
 struct DirectWatchSplitAlarmAck: Codable, Equatable {
