@@ -1096,6 +1096,9 @@ struct DirectWatchReading: Codable, Equatable, Identifiable {
     /// Ownership is recorded per upload service so the phone can continue other destinations.
     var watchNightscoutOwned: Bool? = nil
     var watchDexcomShareOwned: Bool? = nil
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - G6 only: the transmitter's trend in mg/dL per minute, nil when unknown and for G7 and older Watch builds
+    var trendRate: Double? = nil
 
     var id: String { "\(family == .g7 ? "g7:" : "")\(transmitterID):\(sensorStartCounter):\(transmitterSeconds)" }
     var isUsable: Bool { (state == 6 || state == 7) && mgDl.isFinite && (12...400).contains(mgDl) }

@@ -257,3 +257,139 @@ final class BgReadingDownstreamPolicyTests: XCTestCase {
         return reading
     }
 }
+
+/// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+final class DexcomTransmitterTrendTests: XCTestCase {
+    private let now = Date()
+    private var coreDataManager: CoreDataManager!
+
+    override func setUp() {
+        super.setUp()
+        coreDataManager = CoreDataManager(inMemoryModelName: ConstantsCoreData.modelName)
+        DexcomTransmitterTrend.removeAll()
+    }
+
+    override func tearDown() {
+        DexcomTransmitterTrend.removeAll()
+        coreDataManager = nil
+        super.tearDown()
+    }
+
+    // MARK: parsing byte 13
+
+    func testG6GlucoseMessageParsesTrendByte() {
+        XCTAssertEqual(g6Message(trendByte: 0x14)?.trendRate, 2.0)            // +20 tenths
+        XCTAssertEqual(g6Message(trendByte: 0x05)?.trendRate, 0.5)
+        XCTAssertEqual(g6Message(trendByte: 0xF1)?.trendRate, -1.5)           // -15 tenths
+        XCTAssertEqual(g6Message(trendByte: 0xE2)?.trendRate, -3.0)           // -30 tenths
+        XCTAssertNil(g6Message(trendByte: 0x7F)?.trendRate)                   // unknown
+        XCTAssertNil(g6Message(trendByte: 0x80)?.trendRate)                   // Int8.min, treated as unknown
+        XCTAssertEqual(g6Message(trendByte: 0x14)?.calculatedValue, 120)
+        XCTAssertEqual(g6Message(trendByte: 0x14)?.algorithmStatus, .okay)
+    }
+
+    func testG5GlucoseMessageParsesTrendByte() {
+        var bytes: [UInt8] = [0x31, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x78, 0x00, 0x06, 0xF6]
+        XCTAssertEqual(GlucoseDataRxMessage(data: Data(bytes))?.trendRate, -1.0)
+        bytes[13] = 0x7F
+        XCTAssertNil(GlucoseDataRxMessage(data: Data(bytes))?.trendRate)
+    }
+
+    // MARK: rate to arrow, Dexcom limits
+
+    func testRateMapsToDexcomArrowAtBoundaries() {
+        let expectations: [(Double, String, String, Int)] = [
+            (-4.0, "\u{2193}\u{2193}", "DoubleDown", 7),
+            (-3.0, "\u{2193}\u{2193}", "DoubleDown", 7),   // xDrip alone would show ↓ (needs <= -3.5)
+            (-2.9, "\u{2193}", "SingleDown", 6),
+            (-2.0, "\u{2193}", "SingleDown", 6),
+            (-1.9, "\u{2198}", "FortyFiveDown", 5),
+            (-1.0, "\u{2198}", "FortyFiveDown", 5),
+            (-0.9, "\u{2192}", "Flat", 4),
+            (0.0, "\u{2192}", "Flat", 4),
+            (0.9, "\u{2192}", "Flat", 4),
+            (1.0, "\u{2197}", "FortyFiveUp", 3),          // xDrip alone would show → (flat up to and including 1)
+            (1.9, "\u{2197}", "FortyFiveUp", 3),
+            (2.0, "\u{2191}", "SingleUp", 2),             // xDrip alone would show ↗
+            (2.9, "\u{2191}", "SingleUp", 2),
+            (3.0, "\u{2191}\u{2191}", "DoubleUp", 1),     // xDrip alone would show ↑ (needs > 3.5)
+            (3.4, "\u{2191}\u{2191}", "DoubleUp", 1),
+            (5.0, "\u{2191}\u{2191}", "DoubleUp", 1)
+        ]
+        for (rate, arrow, name, ordinal) in expectations {
+            let bgReading = reading(value: 120, secondsAgo: 0)
+            DexcomTransmitterTrend.record(rate: rate, for: bgReading)
+            XCTAssertEqual(bgReading.slopeArrow(), arrow, "rate \(rate)")
+            XCTAssertEqual(bgReading.slopeName, name, "rate \(rate)")
+            XCTAssertEqual(bgReading.slopeOrdinal(), ordinal, "rate \(rate)")
+            XCTAssertFalse(bgReading.hideSlope)
+            // the stored slope stays close to the transmitter's rate
+            XCTAssertEqual(bgReading.calculatedValueSlope * 60_000, rate, accuracy: 0.51, "rate \(rate)")
+        }
+    }
+
+    // MARK: recalculation and fallback
+
+    func testRecalculationKeepsTransmitterTrend() {
+        let previous = reading(value: 100, secondsAgo: 5 * 60)
+        let current = reading(value: 100, secondsAgo: 0)
+        DexcomTransmitterTrend.record(rate: 2.0, for: current)
+
+        // xDrip's own calculation from the readings would be flat
+        let (slope, hidden) = current.calculateSlope(lastBgReadings: [previous])
+        XCTAssertFalse(hidden)
+        XCTAssertEqual(BgReading.slopeOrdinal(slope: slope, hidden: hidden), 2)
+
+        // also without any previous reading (first reading of a session)
+        var noReadings = [BgReading]()
+        NoCalibrator().findSlope(for: current, last2Readings: &noReadings)
+        XCTAssertEqual(current.slopeArrow(), "\u{2191}")
+        XCTAssertFalse(current.hideSlope)
+    }
+
+    func testReadingWithoutTransmitterTrendUsesXDripSlope() {
+        let previous = reading(value: 100, secondsAgo: 5 * 60)
+        let current = reading(value: 110, secondsAgo: 0)
+
+        XCTAssertFalse(DexcomTransmitterTrend.apply(rate: nil, to: current, calibrator: NoCalibrator()))
+        XCTAssertNil(current.transmitterTrendSlope)
+
+        let (slope, hidden) = current.calculateSlope(lastBgReadings: [previous])
+        XCTAssertFalse(hidden)
+        XCTAssertEqual(slope * 60_000, 2.0, accuracy: 0.001)
+    }
+
+    func testNativeModeAppliesTransmitterTrend() {
+        let previous = reading(value: 100, secondsAgo: 5 * 60)
+        let current = reading(value: 100, secondsAgo: 0)
+
+        XCTAssertTrue(DexcomTransmitterTrend.apply(rate: -2.5, to: current, calibrator: NoCalibrator()))
+        var last = [previous]
+        NoCalibrator().findSlope(for: current, last2Readings: &last)
+        XCTAssertEqual(current.slopeArrow(), "\u{2193}")
+    }
+
+    func testNonNativeModeKeepsXDripSlope() {
+        let previous = reading(value: 100, secondsAgo: 5 * 60)
+        let current = reading(value: 100, secondsAgo: 0)
+
+        XCTAssertFalse(DexcomTransmitterTrend.apply(rate: -2.5, to: current, calibrator: DexcomCalibrator()))
+        XCTAssertNil(current.transmitterTrendSlope)
+
+        var last = [previous]
+        DexcomCalibrator().findSlope(for: current, last2Readings: &last)
+        XCTAssertEqual(current.slopeArrow(), "\u{2192}")
+    }
+
+    private func g6Message(trendByte: UInt8) -> DexcomG6GlucoseDataRxMessage? {
+        // opcode, status, sequence (4), timestamp (4), glucose 120 (2), algorithm state okay, trend, 2 more bytes
+        let bytes: [UInt8] = [0x4F, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2C, 0x01, 0x00, 0x00, 0x78, 0x00, 0x06, trendByte, 0x00, 0x00]
+        return DexcomG6GlucoseDataRxMessage(data: Data(bytes), transmitterStartDate: now)
+    }
+
+    private func reading(value: Double, secondsAgo: TimeInterval) -> BgReading {
+        let bgReading = BgReading(timeStamp: now.addingTimeInterval(-secondsAgo), sensor: nil, calibration: nil, rawData: value, deviceName: nil, nsManagedObjectContext: coreDataManager.mainManagedObjectContext)
+        bgReading.calculatedValue = value
+        return bgReading
+    }
+}

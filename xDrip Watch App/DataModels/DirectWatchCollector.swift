@@ -1023,7 +1023,8 @@ import WatchKit
             let reading = DirectWatchReading(transmitterID: configuration.transmitterID, sensorStartCounter: clock.start,
                                          sensorStartDate: clock.epoch.addingTimeInterval(Double(clock.start)),
                                          transmitterSeconds: glucose.seconds,
-                                         measuredAt: clock.epoch.addingTimeInterval(Double(glucose.seconds)), mgDl: glucose.value, state: glucose.state)
+                                         measuredAt: clock.epoch.addingTimeInterval(Double(glucose.seconds)), mgDl: glucose.value, state: glucose.state,
+                                         trendRate: glucose.trendRate) // Tim 2026-12-14: use the G6 transmitter's own trend arrow
             if reading.belongs(to: configuration) { accept(reading) }
             else {
                 status = String(format: TextsDirectWatch.g6StateFormat, Int(glucose.state))
@@ -1462,8 +1463,10 @@ import WatchKit
         let previous = previous ?? DirectWatchAlertPolicy.rateComparisonReading(
             latestAt: reading.measuredAt,
             readings: readings.filter { $0.id != reading.id && $0.belongs(to: configuration) }.map { (measuredAt: $0.measuredAt, mgDl: $0.mgDl) })
-        let arrow = GlucoseAlarmNotificationText.trendArrow(latest: reading.mgDl, latestAt: reading.measuredAt,
-                                                            previous: previous?.mgDl, previousAt: previous?.measuredAt)
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow, else the trend from the reading before
+        let arrow = reading.trendRate.flatMap(DexcomG6Trend.arrow(forRate:))
+            ?? GlucoseAlarmNotificationText.trendArrow(latest: reading.mgDl, latestAt: reading.measuredAt,
+                                                       previous: previous?.mgDl, previousAt: previous?.measuredAt)
         let text = GlucoseAlarmNotificationText.reading(
             valueText: GlucoseAlarmNotificationText.valueText(mgDl: reading.mgDl, isMgDl: configuration.isMgDl),
             isMgDl: configuration.isMgDl, trendArrow: arrow)

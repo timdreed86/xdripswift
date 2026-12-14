@@ -240,6 +240,10 @@ class BgReadingsAccessor: ObservableObject {
 
     /// File and service exports use the unfiltered live edge and the stored historical series.
     func historicalUploadTrend(for reading: BgReading) -> (slope: Double, hidden: Bool) {
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+        if let transmitterTrendSlope = reading.transmitterTrendSlope {
+            return (transmitterTrendSlope, false)
+        }
         guard reading.livePreviousValue != nil || reading.latestSmoothedValue != nil else {
             return (reading.calculatedValueSlope, reading.hideSlope)
         }

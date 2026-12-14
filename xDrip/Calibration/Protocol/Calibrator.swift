@@ -559,14 +559,11 @@ extension Calibrator {
     ///     - bgReading : reading that will be updated
     ///     - last2Readings : previous readings ordered from youngest to oldest - inout parameter to improve performance
     public func findSlope(for bgReading: BgReading, last2Readings: inout Array<BgReading>) {
-        bgReading.hideSlope = true;
-        if last2Readings.count > 0 {
-            let (slope, hide) = bgReading.calculateSlope(lastBgReadings: last2Readings)
-            bgReading.calculatedValueSlope = slope
-            bgReading.hideSlope = hide
-        } else {
-            bgReading.calculatedValueSlope = 0
-        }
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+        // always go through calculateSlope, it returns (0, true) without readings and keeps a stored transmitter trend
+        let (slope, hide) = bgReading.calculateSlope(lastBgReadings: last2Readings)
+        bgReading.calculatedValueSlope = slope
+        bgReading.hideSlope = hide
     }
 }
 
