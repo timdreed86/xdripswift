@@ -238,19 +238,30 @@ private struct WatchAGPProfilePoint {
         bgReadingDatesAsDouble = merged.map { $0.date.timeIntervalSince1970 }
         bgReadingValues = values
         sensorAgeInMinutes = max(0, Date().timeIntervalSince(configuration.sensorStartDate) / 60)
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+        // The newest value's cycle (the phone's copy or the Watch's own) as collected by the Watch with the transmitter's trend.
+        let transmitterTrendRate = merged.first.flatMap { newest in
+            directWatchCollector.readings.first {
+                $0.trendRate != nil && $0.belongs(to: configuration)
+                    && abs($0.measuredAt.timeIntervalSince(newest.date)) <= ConstantsDirectWatch.nativeReadingDuplicateWindow
+            }?.trendRate
+        }
+        if let transmitterTrendRate { slopeOrdinal = DexcomG6Trend.slopeOrdinal(forRate: transmitterTrendRate) }
         if merged.count > 1 {
             let minutes = merged[0].date.timeIntervalSince(merged[1].date) / 60
             let slope = minutes > 0 ? (merged[0].value - merged[1].value) / minutes : 0
             // Match the existing Dexcom arrow boundaries, including equality at each limit.
             // An ordered switch keeps the seven directions readable without a nested ternary.
-            switch slope {
-            case ...(-3.5): slopeOrdinal = 7
-            case ...(-2): slopeOrdinal = 6
-            case ...(-1): slopeOrdinal = 5
-            case ...1: slopeOrdinal = 4
-            case ...2: slopeOrdinal = 3
-            case ...3.5: slopeOrdinal = 2
-            default: slopeOrdinal = 1
+            if transmitterTrendRate == nil {
+                switch slope {
+                case ...(-3.5): slopeOrdinal = 7
+                case ...(-2): slopeOrdinal = 6
+                case ...(-1): slopeOrdinal = 5
+                case ...1: slopeOrdinal = 4
+                case ...2: slopeOrdinal = 3
+                case ...3.5: slopeOrdinal = 2
+                default: slopeOrdinal = 1
+                }
             }
             deltaValueInUserUnit = (merged[0].value - merged[1].value) / (isMgDl ? 1 : 18)
         }

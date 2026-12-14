@@ -1196,6 +1196,8 @@ import AppIntents
             glucose.watchCollectedAt = reading.collectedAt
             glucose.watchNightscoutOwned = reading.watchNightscoutOwned == true
             glucose.watchDexcomShareOwned = reading.watchDexcomShareOwned == true
+            // Tim 2026-12-14: use the G6 transmitter's own trend arrow (sent by the Watch's own G6 reader)
+            glucose.transmitterTrendRate = reading.family == .g7 ? nil : reading.trendRate
             return glucose
         }
         let live = accepted.contains { Date().timeIntervalSince($0.measuredAt) <= ConstantsDirectWatch.readingDelayedAfter }

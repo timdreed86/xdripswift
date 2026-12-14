@@ -1001,6 +1001,45 @@ final class DirectWatchBridgeTests: XCTestCase {
         XCTAssertNil(DexcomG6WatchProtocol.glucose(bytes))
         XCTAssertNil(DexcomG6WatchProtocol.glucose(Data(bytes.prefix(12))))
     }
+    // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    func testGlucoseParserReadsTransmitterTrendByte() {
+        func packet(trend: UInt8) -> Data {
+            var bytes = Data([0x31, 0, 1, 0, 0, 0, 0xf8, 0x11, 0, 0, 123, 0, 6, trend])
+            let crc = DexcomG6WatchProtocol.checksum(bytes)
+            bytes.append(contentsOf: [UInt8(truncatingIfNeeded: crc), UInt8(truncatingIfNeeded: crc >> 8)])
+            return bytes
+        }
+        XCTAssertEqual(DexcomG6WatchProtocol.glucose(packet(trend: 0xEC))?.trendRate, -2.0) // -20 tenths
+        XCTAssertEqual(DexcomG6WatchProtocol.glucose(packet(trend: 0x0F))?.trendRate, 1.5)
+        XCTAssertEqual(DexcomG6WatchProtocol.glucose(packet(trend: 0))?.trendRate, 0)
+        XCTAssertNotNil(DexcomG6WatchProtocol.glucose(packet(trend: 0x7F)))
+        XCTAssertNil(DexcomG6WatchProtocol.glucose(packet(trend: 0x7F))?.trendRate)
+        XCTAssertNil(DexcomG6WatchProtocol.glucose(packet(trend: 0x80))?.trendRate)
+    }
+    func testTransmitterTrendUsesDexcomArrowLimits() {
+        let cases: [(Double, Int, String)] = [
+            (-3.0, 7, "\u{2193}\u{2193}"), (-2.9, 6, "\u{2193}"), (-2.0, 6, "\u{2193}"), (-1.9, 5, "\u{2198}"),
+            (-1.0, 5, "\u{2198}"), (-0.9, 4, "\u{2192}"), (0.9, 4, "\u{2192}"), (1.0, 3, "\u{2197}"),
+            (1.9, 3, "\u{2197}"), (2.0, 2, "\u{2191}"), (2.9, 2, "\u{2191}"), (3.0, 1, "\u{2191}\u{2191}"), (12.6, 1, "\u{2191}\u{2191}")]
+        for (rate, ordinal, arrow) in cases {
+            XCTAssertEqual(DexcomG6Trend.slopeOrdinal(forRate: rate), ordinal, "rate \(rate)")
+            XCTAssertEqual(DexcomG6Trend.arrow(forRate: rate), arrow, "rate \(rate)")
+        }
+        XCTAssertNil(DexcomG6Trend.arrow(forRate: .nan))
+        XCTAssertEqual(DexcomG6Trend.rate(fromTrendByte: 0xE2), DexcomTransmitterTrend.rate(fromTrendByte: 0xE2))
+    }
+    func testReadingCarriesOptionalTrendRateToThePhone() throws {
+        var withTrend = reading()
+        withTrend.trendRate = -1.2
+        let decoded = try JSONDecoder().decode(DirectWatchReading.self, from: JSONEncoder().encode(withTrend))
+        XCTAssertEqual(decoded.trendRate, -1.2)
+        // Older Watch builds send no trendRate key.
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(withTrend)) as? [String: Any])
+        legacy.removeValue(forKey: "trendRate")
+        let decodedLegacy = try JSONDecoder().decode(DirectWatchReading.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(decodedLegacy.trendRate)
+        XCTAssertEqual(decodedLegacy.id, withTrend.id)
+    }
     func testOnlyUsableNativeStatesCanBeImported() {
         XCTAssertTrue(reading().isUsable)
         XCTAssertTrue(reading(state: 7).isUsable)

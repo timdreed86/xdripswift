@@ -413,9 +413,7 @@ enum DexcomTransmitterTrend {
     /// trend rate in mg/dL per minute from the transmitter's signed trend byte (tenths of mg/dL per minute)
     /// - returns nil for 0x7F (unknown) and 0x80 (Int8.min, also treated as unknown)
     static func rate(fromTrendByte byte: UInt8) -> Double? {
-        let trend = Int8(bitPattern: byte)
-        guard trend != Int8.max, trend != Int8.min else { return nil }
-        return Double(trend) / 10
+        DexcomG6Trend.rate(fromTrendByte: byte)
     }
 
     /// slope in mg/dL per millisecond for a transmitter rate in mg/dL per minute
@@ -426,15 +424,14 @@ enum DexcomTransmitterTrend {
     /// (slopeArrow, slopeOrdinal, slopeName, Watch, widgets, Dexcom Share, Nightscout) then shows Dexcom's arrow.
     static func slope(forRate rate: Double) -> Double {
         let margin = 0.001
-        let tenths = Int((rate * 10).rounded())
         let range: ClosedRange<Double>
-        switch tenths {
-        case ...(-30): range = -Double.greatestFiniteMagnitude...(-3.5 - margin)
-        case ...(-20): range = (-3.5 + margin)...(-2 - margin)
-        case ...(-10): range = (-2 + margin)...(-1 - margin)
-        case ..<10: range = (-1 + margin)...(1 - margin)
-        case ..<20: range = (1 + margin)...(2 - margin)
-        case ..<30: range = (2 + margin)...(3.5 - margin)
+        switch DexcomG6Trend.slopeOrdinal(forRate: rate) {
+        case 7: range = -Double.greatestFiniteMagnitude...(-3.5 - margin)
+        case 6: range = (-3.5 + margin)...(-2 - margin)
+        case 5: range = (-2 + margin)...(-1 - margin)
+        case 4: range = (-1 + margin)...(1 - margin)
+        case 3: range = (1 + margin)...(2 - margin)
+        case 2: range = (2 + margin)...(3.5 - margin)
         default: range = (3.5 + margin)...Double.greatestFiniteMagnitude
         }
         return min(max(rate, range.lowerBound), range.upperBound) / 60000

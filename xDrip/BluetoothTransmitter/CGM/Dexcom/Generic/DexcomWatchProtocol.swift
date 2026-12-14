@@ -60,10 +60,46 @@ enum DexcomG6WatchProtocol {
     }
 
 
-    static func glucose(_ data: Data) -> (seconds: UInt32, value: Double, state: UInt8)? {
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - trendRate: byte 13, the transmitter's trend in mg/dL per minute, nil when unknown
+    static func glucose(_ data: Data) -> (seconds: UInt32, value: Double, state: UInt8, trendRate: Double?)? {
         guard data.count >= 16, data.first == 0x31 || data.first == 0x4f, hasValidCRC(data),
               let seconds = DexcomWatchProtocol.uint32(data, at: 6) else { return nil }
-        return (seconds, Double(UInt16(data[10]) | UInt16(data[11] & 0x0f) << 8), data[12])
+        return (seconds, Double(UInt16(data[10]) | UInt16(data[11] & 0x0f) << 8), data[12],
+                DexcomG6Trend.rate(fromTrendByte: data[13]))
+    }
+}
+
+/// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+///
+/// The G5/G6 transmitter's trend, shared by the phone (DexcomTransmitterTrend) and the Watch.
+/// Dexcom's arrows (as in CGMBLEKit): ↓↓ <= -3, ↓ <= -2, ↘ <= -1, → < 1, ↗ < 2, ↑ < 3, ↑↑ >= 3 mg/dL per minute.
+enum DexcomG6Trend {
+    /// trend rate in mg/dL per minute from the transmitter's signed trend byte (tenths of mg/dL per minute)
+    /// - returns nil for 0x7F (unknown) and 0x80 (Int8.min, also treated as unknown)
+    static func rate(fromTrendByte byte: UInt8) -> Double? {
+        let trend = Int8(bitPattern: byte)
+        guard trend != Int8.max, trend != Int8.min else { return nil }
+        return Double(trend) / 10
+    }
+
+    /// xDrip's slope ordinal (1 = ↑↑ ... 4 = → ... 7 = ↓↓) for a transmitter rate, with Dexcom's limits
+    static func slopeOrdinal(forRate rate: Double) -> Int {
+        switch Int((rate * 10).rounded()) {
+        case ...(-30): return 7
+        case ...(-20): return 6
+        case ...(-10): return 5
+        case ..<10: return 4
+        case ..<20: return 3
+        case ..<30: return 2
+        default: return 1
+        }
+    }
+
+    /// "↓↓" ... "↑↑" for a transmitter rate, with Dexcom's limits; nil when the rate is not finite
+    static func arrow(forRate rate: Double) -> String? {
+        guard rate.isFinite else { return nil }
+        return ["\u{2191}\u{2191}", "\u{2191}", "\u{2197}", "\u{2192}", "\u{2198}", "\u{2193}", "\u{2193}\u{2193}"][slopeOrdinal(forRate: rate) - 1]
     }
 }
 
