@@ -8,6 +8,10 @@ struct GlucoseDataRxMessage {
     
     let algorithmStatus: DexcomAlgorithmState
 
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - trend rate in mg/dL per minute from byte 13 (same layout as the G6 message), nil when unknown
+    let trendRate: Double?
+
     init?(data: Data) {
 
         guard data.count >= 14 else { return nil }
@@ -28,7 +32,7 @@ struct GlucoseDataRxMessage {
             
         }
         
-        
+        trendRate = DexcomTransmitterTrend.rate(fromTrendByte: data[13])
         
     }
 

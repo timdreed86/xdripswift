@@ -483,7 +483,10 @@ public class LoopManager: NSObject {
                 reading.timeStamp.timeIntervalSince(lastReadings[$0].timeStamp) >= .minutes(Double(ConstantsBGGraphBuilder.minSlopeInMinutes))
             }
             let trend: (slope: Double, hidden: Bool)
-            if let previousIndex {
+            if let transmitterTrendSlope = reading.transmitterTrendSlope {
+                // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+                trend = (transmitterTrendSlope, false)
+            } else if let previousIndex {
                 trend = BgReading.slope(currentValue: values[index], currentDate: reading.timeStamp,
                                         previousValue: values[previousIndex], previousDate: lastReadings[previousIndex].timeStamp)
             } else {

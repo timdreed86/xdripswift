@@ -16,6 +16,9 @@ public class GlucoseData {
     var watchCollectedAt: Date?
     var watchNightscoutOwned = false
     var watchDexcomShareOwned = false
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - mg/dL per minute as sent by the Dexcom transmitter, nil when absent/unknown (backfill, other CGMs)
+    var transmitterTrendRate: Double?
 
     init(timeStamp:Date, glucoseLevelRaw:Double, backfilledAt: Date? = nil) {
         

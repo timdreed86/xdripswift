@@ -1304,6 +1304,14 @@ import AppIntents
                           matchingReading?.recordPhoneCollection(isBackfill: glucose.isHistoricalCollection) == true {
                     collectionProvenanceChanged = true
                 }
+
+                // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+                // the same cycle may already be stored from the Watch or from backfill (both carry no trend)
+                if duplicateDexcomCycle, let matchingReading, matchingReading.transmitterTrendSlope == nil,
+                   DexcomTransmitterTrend.apply(rate: glucose.transmitterTrendRate, to: matchingReading, calibrator: calibrator) {
+                    // saved by the deferred save above
+                    collectionProvenanceChanged = true
+                }
                 
                 // Backfill can arrive after a newer live reading has already been stored.
                 // Accept older samples only when they fill an empty 5-minute slot.
@@ -1328,6 +1336,9 @@ import AppIntents
                         }
                         
                         let newReading = calibrator.createNewBgReading(rawData: glucose.glucoseLevelRaw, timeStamp: glucose.timeStamp, sensor: activeSensor, last3Readings: &last3ReadingsForNewReading, lastCalibrationsForActiveSensorInLastXDays: &lastCalibrationsForActiveSensorInLastXDays, firstCalibration: firstCalibrationForActiveSensor, lastCalibration: lastCalibrationForActiveSensor, deviceName: self.getCGMTransmitterDeviceName(for: cgmTransmitter), nsManagedObjectContext: coreDataManager.mainManagedObjectContext)
+                        // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+                        // native (Dexcom algorithm) mode only, xDrip's own calibration keeps xDrip's calculated slope
+                        DexcomTransmitterTrend.apply(rate: glucose.transmitterTrendRate, to: newReading, calibrator: calibrator)
                         newReading.valueIsFromWatch = glucose.valueIsFromWatch
                         newReading.watchReceivedAt = glucose.watchReceivedAt
                         newReading.watchCollectedAt = glucose.watchCollectedAt

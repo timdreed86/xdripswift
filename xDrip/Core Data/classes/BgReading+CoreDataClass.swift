@@ -286,6 +286,12 @@ public class BgReading: NSManagedObject {
     /// very close readings can have a small glucose difference which becomes an extreme
     /// per-minute slope. Using at least four minutes keeps the arrow based on trend over time.
     func calculateSlope(lastBgReadings: [BgReading]) -> (Double, Bool) {
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+        // every slope (re)calculation for a reading with a stored transmitter trend keeps that trend
+        if let transmitterTrendSlope = transmitterTrendSlope {
+            return (transmitterTrendSlope, false)
+        }
+
         let minimumTimeInterval = TimeInterval(minutes: Double(ConstantsBGGraphBuilder.minSlopeInMinutes))
 
         guard let lastBgReading = lastBgReadings
@@ -313,6 +319,12 @@ public class BgReading: NSManagedObject {
         }
         
         return ((previousLiveValue(for: lastBgReading) - finalValue) / (lastBgReading.timeStamp.toMillisecondsAsDouble() - timeStamp.toMillisecondsAsDouble()), false)
+    }
+
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - slope in mg/dL per millisecond from the Dexcom transmitter's own trend, nil if this reading has none
+    var transmitterTrendSlope: Double? {
+        DexcomTransmitterTrend.slope(forReadingID: id)
     }
 
     var finalValue: Double {
@@ -385,6 +397,102 @@ public class BgReading: NSManagedObject {
             arrow = "NOT COMPUTABLE"
         }
         return arrow
+    }
+}
+
+// MARK: - DEXCOM TRANSMITTER TREND
+
+/// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+///
+/// In native (Dexcom algorithm) mode the G5/G6 transmitter sends its own trend with each live glucose value.
+/// The rate is kept per reading id outside Core Data (no model migration), so every later slope recalculation
+/// (post-processing, smoothing, next reading) returns the transmitter's trend instead of xDrip's calculated one.
+/// Readings without an entry (backfill, non-native mode, other CGMs, older than the retention) use xDrip's own slope.
+enum DexcomTransmitterTrend {
+
+    /// trend rate in mg/dL per minute from the transmitter's signed trend byte (tenths of mg/dL per minute)
+    /// - returns nil for 0x7F (unknown) and 0x80 (Int8.min, also treated as unknown)
+    static func rate(fromTrendByte byte: UInt8) -> Double? {
+        let trend = Int8(bitPattern: byte)
+        guard trend != Int8.max, trend != Int8.min else { return nil }
+        return Double(trend) / 10
+    }
+
+    /// slope in mg/dL per millisecond for a transmitter rate in mg/dL per minute
+    ///
+    /// Dexcom's arrows (as in CGMBLEKit): ↓↓ <= -3, ↓ <= -2, ↘ <= -1, → < 1, ↗ < 2, ↑ < 3, ↑↑ >= 3.
+    /// xDrip's arrows use other limits (↓↓ <= -3.5, ↓ <= -2, ↘ <= -1, → <= 1, ↗ <= 2, ↑ <= 3.5, ↑↑ above),
+    /// so the rate is clamped just inside the xDrip range of the Dexcom arrow. Every xDrip arrow consumer
+    /// (slopeArrow, slopeOrdinal, slopeName, Watch, widgets, Dexcom Share, Nightscout) then shows Dexcom's arrow.
+    static func slope(forRate rate: Double) -> Double {
+        let margin = 0.001
+        let tenths = Int((rate * 10).rounded())
+        let range: ClosedRange<Double>
+        switch tenths {
+        case ...(-30): range = -Double.greatestFiniteMagnitude...(-3.5 - margin)
+        case ...(-20): range = (-3.5 + margin)...(-2 - margin)
+        case ...(-10): range = (-2 + margin)...(-1 - margin)
+        case ..<10: range = (-1 + margin)...(1 - margin)
+        case ..<20: range = (1 + margin)...(2 - margin)
+        case ..<30: range = (2 + margin)...(3.5 - margin)
+        default: range = (3.5 + margin)...Double.greatestFiniteMagnitude
+        }
+        return min(max(rate, range.lowerBound), range.upperBound) / 60000
+    }
+
+    /// entries older than this are dropped, readings older than this fall back to xDrip's own slope when recalculated
+    static let retention: TimeInterval = 24 * 60 * 60
+
+    static let storeKey = "dexcomTransmitterTrendRates"
+
+    private struct Entry: Codable, Equatable {
+        let rate: Double
+        let timeStamp: Date
+    }
+
+    private static let lock = NSLock()
+    private static var entries: [String: Entry] = UserDefaults.standard.data(forKey: storeKey).flatMap {
+        try? JSONDecoder().decode([String: Entry].self, from: $0)
+    } ?? [:]
+
+    /// records the transmitter rate for the reading when the calibrator is native (NoCalibrator, values are Dexcom's)
+    /// - returns false, leaving xDrip's calculated slope, when the rate is nil or xDrip's own calibration algorithm is used
+    @discardableResult
+    static func apply(rate: Double?, to bgReading: BgReading, calibrator: Calibrator) -> Bool {
+        guard calibrator is NoCalibrator, let rate = rate else { return false }
+        record(rate: rate, for: bgReading)
+        return true
+    }
+
+    /// store the transmitter rate (mg/dL per minute) for a reading and apply it to the reading's slope
+    static func record(rate: Double, for bgReading: BgReading) {
+        lock.lock()
+        entries[bgReading.id] = Entry(rate: rate, timeStamp: bgReading.timeStamp)
+        let oldest = Date().addingTimeInterval(-retention)
+        entries = entries.filter { $0.value.timeStamp >= oldest }
+        if let encoded = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(encoded, forKey: storeKey)
+        }
+        lock.unlock()
+
+        bgReading.calculatedValueSlope = slope(forRate: rate)
+        bgReading.hideSlope = false
+    }
+
+    /// slope in mg/dL per millisecond for the reading, nil if no transmitter trend is stored for it
+    static func slope(forReadingID id: String) -> Double? {
+        lock.lock()
+        let entry = entries[id]
+        lock.unlock()
+        return entry.map { slope(forRate: $0.rate) }
+    }
+
+    /// remove all stored rates, used by tests
+    static func removeAll() {
+        lock.lock()
+        entries = [:]
+        UserDefaults.standard.removeObject(forKey: storeKey)
+        lock.unlock()
     }
 }
 

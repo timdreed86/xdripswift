@@ -1556,7 +1556,8 @@ class CGMG5Transmitter:BluetoothTransmitter, CGMTransmitter {
     ///     - calculatedValue : the value in the reading
     ///     - algorithmStatus : algorithm status
     ///     - timeStamp : timestamp in the reading
-    private func processGlucoseG6DataRxMessageOrGlucoseDataRxMessage(calculatedValue: Double, algorithmStatus: DexcomAlgorithmState, timeStamp: Date) {
+    ///     - trendRate : transmitter trend in mg/dL per minute, nil if unknown (Tim 2026-12-14: use the G6 transmitter's own trend arrow)
+    private func processGlucoseG6DataRxMessageOrGlucoseDataRxMessage(calculatedValue: Double, algorithmStatus: DexcomAlgorithmState, timeStamp: Date, trendRate: Double? = nil) {
         // track the last algorithm status for disconnect filtering
         lastAlgorithmStatus = algorithmStatus
         
@@ -1576,6 +1577,7 @@ class CGMG5Transmitter:BluetoothTransmitter, CGMTransmitter {
         switch algorithmStatus {
         case .okay, .needsCalibration:
             lastGlucoseInSensorDataRxReading = GlucoseData(timeStamp: timeStamp, glucoseLevelRaw: calculatedValue)
+            lastGlucoseInSensorDataRxReading?.transmitterTrendRate = trendRate
             okToRequestBackfill = true
             glucoseTxSent = true
         case .SensorWarmup, .SessionStopped:
@@ -1724,7 +1726,7 @@ class CGMG5Transmitter:BluetoothTransmitter, CGMTransmitter {
             
             trace("in processGlucoseDataRxMessage, received glucoseDataRxMessage, value = %{public}@, algorithm status = %{public}@, transmitter status = %{public}@", log: log, category: ConstantsLog.categoryCGMG5, type: .info, glucoseDataRxMessage.calculatedValue.description, glucoseDataRxMessage.algorithmStatus.description, glucoseDataRxMessage.transmitterStatus.description)
             
-            processGlucoseG6DataRxMessageOrGlucoseDataRxMessage(calculatedValue: glucoseDataRxMessage.calculatedValue, algorithmStatus: glucoseDataRxMessage.algorithmStatus, timeStamp: Date())
+            processGlucoseG6DataRxMessageOrGlucoseDataRxMessage(calculatedValue: glucoseDataRxMessage.calculatedValue, algorithmStatus: glucoseDataRxMessage.algorithmStatus, timeStamp: Date(), trendRate: glucoseDataRxMessage.trendRate)
 
             if useOtherApp {
                 publishCoexistenceGlucoseIfSessionKnown()
@@ -1754,21 +1756,23 @@ class CGMG5Transmitter:BluetoothTransmitter, CGMTransmitter {
             return
         }
 
-        trace("in processGlucoseG6DataRxMessage, received glucoseDataRxMessage, value = %{public}@, timeStamp = %{public}@, algorithmState = %{public}@, transmitterStatus = %{public}@",
+        trace("in processGlucoseG6DataRxMessage, received glucoseDataRxMessage, value = %{public}@, timeStamp = %{public}@, algorithmState = %{public}@, transmitterStatus = %{public}@, trendRate = %{public}@",
               log: log,
               category: ConstantsLog.categoryCGMG5,
               type: .debug,
               glucoseDataRxMessage.calculatedValue.description,
               glucoseDataRxMessage.timeStamp.toStringForTrace(timeStyle: .long, dateStyle: .none),
               glucoseDataRxMessage.algorithmStatus.description,
-              glucoseDataRxMessage.transmitterStatus.description)
+              glucoseDataRxMessage.transmitterStatus.description,
+              glucoseDataRxMessage.trendRate?.description ?? "nil")
 
         // Always update internal state via the shared helper so sensor status / sensor start
         // bookkeeping stays consistent across modes.
         processGlucoseG6DataRxMessageOrGlucoseDataRxMessage(
             calculatedValue: glucoseDataRxMessage.calculatedValue,
             algorithmStatus: glucoseDataRxMessage.algorithmStatus,
-            timeStamp: glucoseDataRxMessage.timeStamp
+            timeStamp: glucoseDataRxMessage.timeStamp,
+            trendRate: glucoseDataRxMessage.trendRate
         )
 
         // Co-existence normally publishes the observed glucose frame immediately. During the first
