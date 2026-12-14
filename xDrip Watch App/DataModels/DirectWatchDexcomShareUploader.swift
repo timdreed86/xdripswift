@@ -208,7 +208,8 @@ import Security
         } else {
             slope = 0
         }
-        let trend = Self.trend(for: slope)
+        // Tim 2026-12-14: use the G6 transmitter's own trend arrow, else the slope from the reading before
+        let trend = Self.trend(for: slope, transmitterTrendRate: reading.trendRate)
         let payload = Payload(sampleID: reading.id, date: reading.measuredAt,
                               value: Int(reading.mgDl.rounded()), trend: trend.ordinal, direction: trend.direction)
         store.deliveries[reading.id] = Delivery(payload: payload, baseURL: baseURL, username: credentials.username,
@@ -521,7 +522,16 @@ import Security
 
     // MARK: - Payload and diagnostics
 
-    private static func trend(for slope: Double) -> (ordinal: Int, direction: String) {
+    /// Share's Trend ordinal (1 = DoubleUp ... 7 = DoubleDown) and direction, as the phone uploads them
+    /// (BgReading.slopeOrdinal / slopeName).
+    /// Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    /// - transmitterTrendRate: the G6 transmitter's trend (mg/dL per minute), used with Dexcom's limits when present
+    static func trend(for slope: Double, transmitterTrendRate: Double? = nil) -> (ordinal: Int, direction: String) {
+        let directions = ["DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown"]
+        if let transmitterTrendRate, transmitterTrendRate.isFinite {
+            let ordinal = DexcomG6Trend.slopeOrdinal(forRate: transmitterTrendRate)
+            return (ordinal, directions[ordinal - 1])
+        }
         switch slope {
         case ...(-3.5): return (7, "DoubleDown")
         case ...(-2): return (6, "SingleDown")

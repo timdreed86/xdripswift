@@ -1028,6 +1028,23 @@ final class DirectWatchBridgeTests: XCTestCase {
         XCTAssertNil(DexcomG6Trend.arrow(forRate: .nan))
         XCTAssertEqual(DexcomG6Trend.rate(fromTrendByte: 0xE2), DexcomTransmitterTrend.rate(fromTrendByte: 0xE2))
     }
+    // Tim 2026-12-14: use the G6 transmitter's own trend arrow
+    @MainActor func testWatchShareUploadUsesTransmitterTrendWithDexcomLimits() {
+        // -3.2 mg/dL/min from two readings is SingleDown with xDrip's limits; the transmitter's -3.0 is DoubleDown.
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: -3.2) == (6, "SingleDown"))
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: -3.2, transmitterTrendRate: -3.0) == (7, "DoubleDown"))
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: 0, transmitterTrendRate: 1.0) == (3, "FortyFiveUp"))
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: 0, transmitterTrendRate: 0.9) == (4, "Flat"))
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: 0, transmitterTrendRate: 3.0) == (1, "DoubleUp"))
+        XCTAssertTrue(DirectWatchDexcomShareUploader.trend(for: 2.5, transmitterTrendRate: nil) == (2, "SingleUp"))
+        // Same ordinal and name the phone uploads for that arrow.
+        for rate in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0] {
+            let trend = DirectWatchDexcomShareUploader.trend(for: 0, transmitterTrendRate: rate)
+            let phoneSlope = DexcomTransmitterTrend.slope(forRate: rate)
+            XCTAssertEqual(trend.ordinal, BgReading.slopeOrdinal(slope: phoneSlope, hidden: false), "rate \(rate)")
+            XCTAssertEqual(trend.direction, BgReading.slopeName(slope: phoneSlope, hidden: false), "rate \(rate)")
+        }
+    }
     func testReadingCarriesOptionalTrendRateToThePhone() throws {
         var withTrend = reading()
         withTrend.trendRate = -1.2
